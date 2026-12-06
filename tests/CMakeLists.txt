@@ -40,12 +40,14 @@ endif ()
 
 set(BUILD_GMOCK OFF CACHE BOOL "Don't build GMock" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "Don't install GTest" FORCE)
-add_subdirectory("${CMAKE_SOURCE_DIR}/external/gtest" ${CMAKE_BINARY_DIR}/googletest)
-include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/external/gtest/googletest/include")
+add_subdirectory("${PROJECT_SOURCE_DIR}/external/gtest" ${CMAKE_CURRENT_BINARY_DIR}/googletest)
+include_directories(SYSTEM "${PROJECT_SOURCE_DIR}/external/gtest/googletest/include")
 set(GTEST_LIBRARIES gtest gtest_main)
 
 message(STATUS "Copying test data directory...")
 file(COPY data DESTINATION .) # Copy data directory from source root to build root
+
+add_subdirectory(tests_common)
 
 if (CMAKE_BUILD_TYPE STREQUAL "fuzz" OR OSSFUZZ)
   add_subdirectory(fuzz)
@@ -100,7 +102,7 @@ if (${MONERO_WALLET_CRYPTO_BENCH} STREQUAL "auto")
   if (DEFINED AVAILABLE)
     list(APPEND MONERO_WALLET_CRYPTO_BENCH ${AVAILABLE})
   endif ()
-  message("Wallet crypto bench is using ${MONERO_WALLET_CRYPTO_BENCH}")
+  message(STATUS "Wallet crypto bench is using ${MONERO_WALLET_CRYPTO_BENCH}")
 endif ()
 
 list(REMOVE_DUPLICATES MONERO_WALLET_CRYPTO_BENCH)

@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2024, The Monero Project
+// Copyright (c) 2014-2026, The Monero Project
 // All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without modification, are
@@ -30,6 +30,7 @@
 
 #include "blockchain_db/blockchain_db.h"
 #include "cryptonote_basic/blobdatatype.h" // for type blobdata
+#include "fcmp_pp/fcmp_pp_types.h"
 #include "ringct/rctTypes.h"
 #include <boost/thread/tss.hpp>
 
@@ -64,6 +65,13 @@ typedef struct mdb_txn_cursors
 
   MDB_cursor *m_txc_spent_keys;
 
+  MDB_cursor *m_txc_locked_outputs;
+  MDB_cursor *m_txc_timelocked_outputs;
+  MDB_cursor *m_txc_leaves;
+  MDB_cursor *m_txc_layers;
+  MDB_cursor *m_txc_tree_edges;
+  MDB_cursor *m_txc_tree_meta;
+
   MDB_cursor *m_txc_txpool_meta;
   MDB_cursor *m_txc_txpool_blob;
 
@@ -87,6 +95,12 @@ typedef struct mdb_txn_cursors
 #define m_cur_tx_indices	m_cursors->m_txc_tx_indices
 #define m_cur_tx_outputs	m_cursors->m_txc_tx_outputs
 #define m_cur_spent_keys	m_cursors->m_txc_spent_keys
+#define m_cur_locked_outputs	m_cursors->m_txc_locked_outputs
+#define m_cur_timelocked_outputs	m_cursors->m_txc_timelocked_outputs
+#define m_cur_leaves		m_cursors->m_txc_leaves
+#define m_cur_layers		m_cursors->m_txc_layers
+#define m_cur_tree_edges	m_cursors->m_txc_tree_edges
+#define m_cur_tree_meta	m_cursors->m_txc_tree_meta
 #define m_cur_txpool_meta	m_cursors->m_txc_txpool_meta
 #define m_cur_txpool_blob	m_cursors->m_txc_txpool_blob
 #define m_cur_alt_blocks	m_cursors->m_txc_alt_blocks
@@ -109,6 +123,12 @@ typedef struct mdb_rflags
   bool m_rf_tx_indices;
   bool m_rf_tx_outputs;
   bool m_rf_spent_keys;
+  bool m_rf_locked_outputs;
+  bool m_rf_timelocked_outputs;
+  bool m_rf_leaves;
+  bool m_rf_layers;
+  bool m_rf_tree_edges;
+  bool m_rf_tree_meta;
   bool m_rf_txpool_meta;
   bool m_rf_txpool_blob;
   bool m_rf_alt_blocks;
@@ -161,6 +181,7 @@ struct mdb_txn_safe
   bool m_batch_txn = false;
   bool m_check;
   static std::atomic<uint64_t> num_active_txns;
+  static thread_local uint64_t num_active_txns_per_thread;
 
   // could use a mutex here, but this should be sufficient.
   static std::atomic_flag creation_gate;
@@ -183,7 +204,7 @@ struct mdb_txn_safe
 class BlockchainLMDB final: public BlockchainDB
 {
 public:
-  BlockchainLMDB(bool batch_transactions=true);
+  BlockchainLMDB(bool batch_transactions=true, std::shared_ptr<fcmp_pp::curve_trees::CurveTreesV1> curve_trees = fcmp_pp::curve_trees::curve_trees_v1());
   ~BlockchainLMDB();
 
   void open(const std::string& filename, const int mdb_flags=0) override;
@@ -254,11 +275,11 @@ public:
   bool get_tx_blob(const crypto::hash& h, cryptonote::blobdata &tx) const override;
   bool get_pruned_tx_blob(const crypto::hash& h, cryptonote::blobdata &tx) const override;
   bool get_pruned_tx_blobs_from(const crypto::hash& h, size_t count, std::vector<cryptonote::blobdata> &bd) const override;
-  bool get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::pair<crypto::hash, cryptonote::blobdata>>>>& blocks, bool pruned, bool get_miner_tx_hash) const override;
+  bool get_blocks_from(uint64_t start_height, size_t min_block_count, size_t max_block_count, size_t max_tx_count, size_t max_size, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, cryptonote::blobdata>>>>& blocks, bool pruned, bool get_miner_tx_hash) const override;
   bool get_prunable_tx_blob(const crypto::hash& h, cryptonote::blobdata &tx) const override;
   bool get_prunable_tx_hash(const crypto::hash& tx_hash, crypto::hash &prunable_hash) const override;
 
-  std::vector<crypto::hash> get_txids_loose(const crypto::hash& h, std::uint32_t bits, uint64_t max_num_txs = 0) override;
+  std::vector<crypto::hash> get_txids_loose(const crypto::hash& h, std::uint32_t bits, relay_category category, uint64_t max_num_txs = 0) override;
 
   uint64_t get_tx_count() const override;
 
@@ -266,13 +287,15 @@ public:
 
   uint64_t get_tx_block_height(const crypto::hash& h) const override;
 
+  uint64_t total_outputs() const override;
+
   uint64_t get_num_outputs(const uint64_t& amount) const override;
 
   output_data_t get_output_key(const uint64_t& amount, const uint64_t& index, bool include_commitmemt) const override;
   void get_output_key(const epee::span<const uint64_t> &amounts, const std::vector<uint64_t> &offsets, std::vector<output_data_t> &outputs, bool allow_partial = false) const override;
 
-  tx_out_index get_output_tx_and_index_from_global(const uint64_t& index) const override;
-  void get_output_tx_and_index_from_global(const std::vector<uint64_t> &global_indices,
+  tx_out_index get_output_tx_and_index_from_unified(const uint64_t& index) const override;
+  void get_output_tx_and_index_from_unified(const std::vector<uint64_t> &global_indices,
       std::vector<tx_out_index> &tx_out_indices) const;
 
   tx_out_index get_output_tx_and_index(const uint64_t& amount, const uint64_t& index) const override;
@@ -325,6 +348,7 @@ public:
                             , const difficulty_type& cumulative_difficulty
                             , const uint64_t& coins_generated
                             , const std::vector<std::pair<transaction, blobdata>>& txs
+                            , const std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments
                             ) override;
 
   void set_batch_transactions(bool batch_transactions) override;
@@ -342,7 +366,7 @@ public:
 
   bool block_rtxn_start(MDB_txn **mtxn, mdb_txn_cursors **mcur) const;
 
-  void pop_block(block& blk, std::vector<transaction>& txs) override;
+  void pop_block(block& blk, std::vector<transaction>* txs) override;
 
   bool can_thread_bulk_indices() const override { return true; }
 
@@ -362,6 +386,7 @@ public:
 
   // helper functions
   static int compare_uint64(const MDB_val *a, const MDB_val *b);
+  static int compare_little_endian_uint64(const MDB_val *a, const MDB_val *b);
   static int compare_hash32(const MDB_val *a, const MDB_val *b);
   static int compare_string(const MDB_val *a, const MDB_val *b);
 
@@ -400,7 +425,7 @@ private:
 
   void remove_tx_outputs(const uint64_t tx_id, const transaction& tx);
 
-  void remove_output(const uint64_t amount, const uint64_t& out_index);
+  void remove_output(const bool is_coinbase, const uint64_t amount, const uint64_t& out_index);
 
   void prune_outputs(uint64_t amount) override;
 
@@ -408,7 +433,44 @@ private:
 
   void remove_spent_key(const crypto::key_image& k_image) override;
 
-  uint64_t num_outputs() const;
+  //
+  // Curve tree related db calls (private)
+  //
+
+  std::vector<crypto::ec_point> grow_with_tree_extension(const fcmp_pp::CompressedTreeExtension &tree_extension) override;
+
+  crypto::ec_point grow_layer(const fcmp_pp::CompressedLayerExtension &layer_extension, const uint64_t layer_idx);
+
+  uint64_t trim_leaves(const uint64_t new_n_leaf_tuples, const uint64_t trim_block_idx) override;
+
+  void trim_layers(const uint64_t new_n_leaf_tuples,
+    const std::vector<uint64_t> &new_n_elems_per_layer,
+    const std::vector<crypto::ec_point> &new_tree_edge,
+    const uint64_t new_root_layer_idx) override;
+
+  void trim_layer(const uint64_t new_n_elems_in_layer, const uint64_t layer_idx);
+
+  void add_locked_outs(const fcmp_pp::OutsByLastLockedBlock& outs_by_last_locked_block, const std::unordered_map<uint64_t/*unified_id*/, uint64_t/*last locked block_id*/>& timelocked_outputs) override;
+
+  std::vector<fcmp_pp::UnifiedOutput> get_outs_at_last_locked_block_idx(uint64_t block_id) const override;
+
+  void del_locked_outs_at_block_idx(uint64_t block_idx) override;
+
+  uint64_t get_n_leaf_tuples() const override;
+
+  uint64_t get_block_n_leaf_tuples(const uint64_t block_idx) const override;
+
+  uint8_t get_tree_root_at_blk_idx(const uint64_t blk_idx, crypto::ec_point &tree_root_out) const override;
+
+  uint64_t get_tree_block_idx() const override;
+
+  std::vector<crypto::ec_point> get_tree_edge(uint64_t block_id) const override;
+
+  void save_tree_meta(const uint64_t block_idx, const uint64_t n_leaf_tuples, const std::vector<crypto::ec_point> &tree_edge) override;
+
+  void del_tree_meta(const uint64_t block_idx) override;
+
+  std::vector<fcmp_pp::UnifiedOutput> get_unified_outputs_by_id(const std::vector<uint64_t> &unified_ids) const;
 
   // Hard fork
   void set_hard_fork_version(uint64_t height, uint8_t version) override;
@@ -447,6 +509,9 @@ private:
   // migrate from DB version 4 to 5
   void migrate_4_5();
 
+  // migrate from DB version 5 to 7
+  void migrate_5_7();
+
   void cleanup_batch();
 
 private:
@@ -468,6 +533,13 @@ private:
   MDB_dbi m_output_amounts;
 
   MDB_dbi m_spent_keys;
+
+  MDB_dbi m_locked_outputs;
+  MDB_dbi m_timelocked_outputs;
+  MDB_dbi m_leaves;
+  MDB_dbi m_layers;
+  MDB_dbi m_tree_edges;
+  MDB_dbi m_tree_meta;
 
   MDB_dbi m_txpool_meta;
   MDB_dbi m_txpool_blob;

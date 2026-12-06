@@ -6,6 +6,7 @@ on:
       - 'contrib/depends/**'
       - 'contrib/guix/**'
       - '!contrib/**.md'
+      - 'external/**'
       - '.github/workflows/guix.yml'
       - '**/Cargo.lock'
   pull_request:
@@ -13,8 +14,13 @@ on:
       - 'contrib/depends/**'
       - 'contrib/guix/**'
       - '!contrib/**.md'
+      - 'external/**'
       - '.github/workflows/guix.yml'
       - '**/Cargo.lock'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   cache-sources:

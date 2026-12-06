@@ -1,4 +1,4 @@
-// Copyright (c) 2019-2024, The Monero Project
+// Copyright (c) 2019-2026, The Monero Project
 //
 // All rights reserved.
 //
@@ -30,7 +30,8 @@
 
 #include <boost/chrono/chrono.hpp>
 #include <boost/thread/thread_only.hpp>
-#include <limits>
+#include <ctime>
+#include "blockchain_db/locked_txn.h"
 #include "string_tools.h"
 
 #define INIT_MEMPOOL_TEST()                                   \
@@ -44,23 +45,49 @@
 
 txpool_base::txpool_base()
   : test_chain_unit_base()
-  , m_broadcasted_tx_count(0)
+  , m_all_ki_count(0)
   , m_all_tx_count(0)
 {
-  REGISTER_CALLBACK_METHOD(txpool_spend_key_public, increase_broadcasted_tx_count);
   REGISTER_CALLBACK_METHOD(txpool_spend_key_public, increase_all_tx_count);
+  REGISTER_CALLBACK_METHOD(txpool_spend_key_public, decrease_all_tx_count);
+  REGISTER_CALLBACK_METHOD(txpool_spend_key_public, increase_all_ki_count);
+  REGISTER_CALLBACK_METHOD(txpool_spend_key_public, decrease_all_ki_count);
   REGISTER_CALLBACK_METHOD(txpool_spend_key_public, check_txpool_spent_keys);
-}
-
-bool txpool_base::increase_broadcasted_tx_count(cryptonote::core& /*c*/, size_t /*ev_index*/, const std::vector<test_event_entry>& /*events*/)
-{
-  ++m_broadcasted_tx_count;
-  return true;
 }
 
 bool txpool_base::increase_all_tx_count(cryptonote::core& /*c*/, size_t /*ev_index*/, const std::vector<test_event_entry>& /*events*/)
 {
   ++m_all_tx_count;
+  ++m_all_ki_count;
+  return true;
+}
+
+bool txpool_base::decrease_all_tx_count(cryptonote::core& /*c*/, size_t /*ev_index*/, const std::vector<test_event_entry>& /*events*/)
+{
+  if (0 == m_all_tx_count || 0 == m_all_ki_count)
+  {
+    MERROR("txpool_base: cannot decrease tx/ki count past 0");
+    return false;
+  }
+  --m_all_tx_count;
+  --m_all_ki_count;
+  return true;
+}
+
+bool txpool_base::increase_all_ki_count(cryptonote::core& /*c*/, size_t /*ev_index*/, const std::vector<test_event_entry>& /*events*/)
+{
+  ++m_all_ki_count;
+  return true;
+}
+
+bool txpool_base::decrease_all_ki_count(cryptonote::core& /*c*/, size_t /*ev_index*/, const std::vector<test_event_entry>& /*events*/)
+{
+  if (0 == m_all_ki_count)
+  {
+    MERROR("txpool_base: cannot decrease ki count past 0");
+    return false;
+  }
+  --m_all_ki_count;
   return true;
 }
 
@@ -68,25 +95,21 @@ bool txpool_base::check_txpool_spent_keys(cryptonote::core& c, size_t /*ev_index
 {
   std::vector<cryptonote::tx_info> infos{};
   std::vector<cryptonote::spent_key_image_info> key_images{};
-  if (!c.get_pool_transactions_and_spent_keys_info(infos, key_images) || infos.size() != m_broadcasted_tx_count || key_images.size() != m_broadcasted_tx_count)
+  if (!c.get_pool_transactions_and_spent_keys_info(infos, key_images))
   {
-    MERROR("Failed broadcasted spent keys retrieval - Expected Broadcasted Count: " << m_broadcasted_tx_count << " Actual Info Count: " << infos.size() << " Actual Key Image Count: " << key_images.size());
+    MERROR("Failed to fetch mempool info");
     return false;
   }
 
-  infos.clear();
-  key_images.clear();
-  if (!c.get_pool_transactions_and_spent_keys_info(infos, key_images, false) || infos.size() != m_broadcasted_tx_count || key_images.size() != m_broadcasted_tx_count)
+  if (infos.size() != m_all_tx_count)
   {
-    MERROR("Failed broadcasted spent keys retrieval - Expected Broadcasted Count: " << m_broadcasted_tx_count << " Actual Info Count: " << infos.size() << " Actual Key Image Count: " << key_images.size());
+    MERROR("Failed mempool tx count: expected " << m_all_tx_count << " vs actual " << infos.size());
     return false;
   }
 
-  infos.clear();
-  key_images.clear();
-  if (!c.get_pool_transactions_and_spent_keys_info(infos, key_images, true) || infos.size() != m_all_tx_count || key_images.size() != m_all_tx_count)
+  if (key_images.size() != m_all_ki_count)
   {
-    MERROR("Failed all spent keys retrieval - Expected All Count: " << m_all_tx_count << " Actual Info Count: " << infos.size() << " Actual Key Image Count: " << key_images.size());
+    MERROR("Failed mempool spent keys count: expected " << m_all_ki_count << " vs actual " << key_images.size());
     return false;
   }
 
@@ -99,7 +122,6 @@ bool txpool_spend_key_public::generate(std::vector<test_event_entry>& events) co
 
   DO_CALLBACK(events, "check_txpool_spent_keys");
   MAKE_TX(events, tx_0, miner_account, bob_account, send_amount, blk_0r);
-  DO_CALLBACK(events, "increase_broadcasted_tx_count");
   DO_CALLBACK(events, "increase_all_tx_count");
   DO_CALLBACK(events, "check_txpool_spent_keys");
 
@@ -117,6 +139,338 @@ bool txpool_spend_key_all::generate(std::vector<test_event_entry>& events)
   DO_CALLBACK(events, "check_txpool_spent_keys");
 
   return true;
+}
+
+bool txpool_drops_tx_into_blockchain::generate(std::vector<test_event_entry>& events) const
+{
+  INIT_MEMPOOL_TEST();
+
+  // test 0 in mempool
+  DO_CALLBACK(events, "check_txpool_spent_keys");
+
+  // add 1 tx to mempool
+  MAKE_TX(events, tx_0, miner_account, bob_account, send_amount, blk_0r);
+  DO_CALLBACK(events, "increase_all_tx_count");
+  DO_CALLBACK(events, "check_txpool_spent_keys");
+
+  // mine block, which removes tx from mempool
+  MAKE_NEXT_BLOCK_TX1(events, blk_1, blk_0r, miner_account, tx_0)
+  DO_CALLBACK(events, "decrease_all_tx_count");
+  DO_CALLBACK(events, "check_txpool_spent_keys");
+
+  return true;
+}
+
+txpool_cleanup_after_hf::txpool_cleanup_after_hf(): txpool_base(),
+  m_main_chain_txid(), m_cleaned_txid(), m_post_v16_fork()
+{
+  REGISTER_CALLBACK_METHOD(txpool_cleanup_after_hf, set_txids_from_events)
+  REGISTER_CALLBACK_METHOD(txpool_cleanup_after_hf, set_post_v16_fork)
+  REGISTER_CALLBACK_METHOD(txpool_cleanup_after_hf, check_txid_in_chain)
+  REGISTER_CALLBACK_METHOD(txpool_cleanup_after_hf, wait_until_txid_gone)
+}
+
+bool txpool_cleanup_after_hf::generate(std::vector<test_event_entry>& events) const
+{
+  uint64_t send_amount = 1000;
+  uint64_t ts_start = 1338224400;
+  GENERATE_ACCOUNT(miner_account);
+  GENERATE_ACCOUNT(bob_account);
+  MAKE_GENESIS_BLOCK(events, blk_0, miner_account, ts_start);
+
+  static const event_replay_settings settings{
+    .hard_forks = {{
+        {1, 1},
+        {2, 2},
+        {3, 3},
+        {4, 4},
+        {5, 5},
+        {6, 6},
+        {7, 7},
+        {8, 8},
+        {9, 9},
+        {10, 10},
+        {11, 11},
+        {12, 12},
+        {13, 13},
+        {14, 14},
+        {15, 15},
+        {16, 80}, //v16 is the softfork disallowing BP range proofs and no-view-tag txs
+    }}
+  };
+  events.push_back(settings);
+  const auto get_ideal_hf_version = [](size_t h) -> uint8_t {
+    for (auto it = settings.hard_forks->crbegin(); it != settings.hard_forks->crend(); ++it)
+      if (h >= it->second)
+        return it->first;
+    return 0;
+  };
+
+  // mine to 1 block before v16 soft fork
+  const size_t height_target = settings.hard_forks->back().second - 1;
+  size_t height = 1;
+  cryptonote::block blk_0r = blk_0;
+  for (; height < height_target; ++height)
+  {
+    const uint8_t hf_version = get_ideal_hf_version(height);
+    if (!generator.construct_block(blk_0r, blk_0r, miner_account, {}, hf_version))
+      return false;
+    events.push_back(blk_0r);
+  }
+
+  const auto make_bp_tx = [&]() -> cryptonote::transaction {
+    cryptonote::transaction tx;
+    if (!construct_tx_to_key(events, tx, blk_0r, miner_account, bob_account,
+        send_amount, TESTS_DEFAULT_FEE, /*nmix=*/15, /*rct=*/true,
+        rct::RangeProofPaddedBulletproof, /*bp_version=*/3,
+        /*check_unlock_time=*/true, /*fnc_tx_in_accept=*/{},
+        /*use_view_tags=*/false))
+      throw std::runtime_error("Could not make a BP tx");
+    events.push_back(tx);
+    return tx;
+  };
+
+  DO_CALLBACK(events, "check_txpool_spent_keys");
+
+  // add BP / no-view-tag TX to mempool
+  const cryptonote::transaction tx_0 = make_bp_tx();
+  DO_CALLBACK(events, "increase_all_tx_count");
+  for (size_t i = 1; i < tx_0.vin.size(); ++i)
+    DO_CALLBACK(events, "increase_all_ki_count");
+  DO_CALLBACK(events, "check_txpool_spent_keys");
+
+  // add another
+  const cryptonote::transaction tx_1 = make_bp_tx();
+  DO_CALLBACK(events, "increase_all_tx_count");
+  for (size_t i = 1; i < tx_1.vin.size(); ++i)
+    DO_CALLBACK(events, "increase_all_ki_count");
+  DO_CALLBACK(events, "check_txpool_spent_keys");
+  DO_CALLBACK(events, "set_txids_from_events");
+
+  // mine last v15 block containing only first tx
+  MAKE_NEXT_BLOCK_TX_LIST(events, last_bp_block, blk_0r, miner_account,
+    {tx_0});
+  DO_CALLBACK(events, "decrease_all_tx_count");
+  for (size_t i = 1; i < tx_0.vin.size(); ++i)
+    DO_CALLBACK(events, "decrease_all_ki_count");
+  DO_CALLBACK(events, "check_txpool_spent_keys");
+  DO_CALLBACK(events, "set_post_v16_fork");
+  DO_CALLBACK(events, "check_txid_in_chain");
+
+  // try add another tx (should fail, checked in our `check_tx_verification_context()`)
+  make_bp_tx();
+  DO_CALLBACK(events, "check_txpool_spent_keys");
+
+  // wait until old tx is cleaned up
+  DO_CALLBACK(events, "wait_until_txid_gone");
+  DO_CALLBACK(events, "decrease_all_tx_count");
+  for (size_t i = 1; i < tx_1.vin.size(); ++i)
+    DO_CALLBACK(events, "decrease_all_ki_count");
+  DO_CALLBACK(events, "check_txpool_spent_keys");
+
+  return true;
+}
+
+bool txpool_cleanup_after_hf::check_tx_verification_context(const cryptonote::tx_verification_context& tvc, bool tx_added, size_t /*event_index*/, const cryptonote::transaction& tx)
+{
+  if (m_post_v16_fork && tx.version == 2 && tx.rct_signatures.type == rct::RCTTypeCLSAG)
+    return !tx_added && tvc.m_verifivation_failed;
+  return !tvc.m_verifivation_failed;
+}
+
+bool txpool_cleanup_after_hf::set_txids_from_events(cryptonote::core& c,
+  size_t ev_index,
+  const std::vector<test_event_entry>& events)
+{
+  // step back until right at v16 change
+  auto it = events.crbegin();
+  for (; it != events.crend(); ++it)
+  {
+    const callback_entry *pcb = boost::strict_get<callback_entry>(&*it);
+    if (pcb && pcb->callback_name == "set_post_v16_fork")
+      break;
+  }
+  // assign last TXID to `m_cleaned_txid` and 2nd last to `m_main_chain_txid`
+  for (; it != events.crend(); ++it)
+  {
+    const cryptonote::transaction *ptx = boost::strict_get<cryptonote::transaction>(&*it);
+    if (!ptx)
+      continue;
+    if (m_cleaned_txid == crypto::null_hash)
+    {
+      m_cleaned_txid = cryptonote::get_transaction_hash(*ptx);
+    }
+    else
+    {
+      m_main_chain_txid = cryptonote::get_transaction_hash(*ptx);
+      break;
+    }
+  }
+  return m_cleaned_txid != crypto::null_hash && m_main_chain_txid != crypto::null_hash;
+}
+
+bool txpool_cleanup_after_hf::set_post_v16_fork(cryptonote::core& c,
+  size_t ev_index, const std::vector<test_event_entry>& events)
+{
+  m_post_v16_fork = true;
+  return true;
+}
+
+bool txpool_cleanup_after_hf::check_txid_in_chain(cryptonote::core& c,
+  size_t ev_index, const std::vector<test_event_entry>& events)
+{
+  CHECK_AND_ASSERT_MES(m_main_chain_txid != crypto::null_hash, false,
+    "txpool_cleanup_after_hf main chain txid wasn't set");
+  const bool in_chain = c.get_blockchain_storage().have_tx(m_main_chain_txid);
+  CHECK_AND_ASSERT_MES(in_chain, false, "Missing expected TX in blockchain");
+  return true;
+}
+
+bool txpool_cleanup_after_hf::wait_until_txid_gone(cryptonote::core& c,
+  size_t ev_index, const std::vector<test_event_entry>& events)
+{
+  constexpr auto max_wait_time = std::chrono::seconds(32);
+  const auto start_time = std::chrono::steady_clock::now();
+
+  c.on_idle();
+
+  CHECK_AND_ASSERT_MES(m_cleaned_txid != crypto::null_hash, false,
+    "txpool_cleanup_after_hf cleaned txid wasn't set");
+
+  while (std::chrono::steady_clock::now() - start_time < max_wait_time)
+  {
+    const bool in_chain = c.get_blockchain_storage().have_tx(m_cleaned_txid);
+    CHECK_AND_ASSERT_MES(!in_chain, false,
+      "TX to be cleaned is unexpectedly in blockchain");
+    std::vector<crypto::hash> pool_txids;
+    CHECK_AND_ASSERT_MES(c.get_pool_transaction_hashes(pool_txids), false,
+      "Faild to fetch mempool TXIDs");
+    if (pool_txids.empty())
+    {
+      const auto elapsed_ms = std::chrono::duration_cast
+        <std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - start_time).count();
+      MINFO("Mempool was cleaned in " << elapsed_ms << "ms");
+      return true;
+    }
+    CHECK_AND_ASSERT_MES(pool_txids.size() == 1, false,
+      "Too many TXIDs in mempool");
+    CHECK_AND_ASSERT_MES(pool_txids.at(0) == m_cleaned_txid, false,
+      "Unexpected TX in mempool while waiting for cleanse");
+    boost::this_thread::sleep_for(boost::chrono::milliseconds(500));
+    c.on_idle();
+  }
+
+  MERROR("Timed out waiting for expired tx to exit mempool");
+  return false;
+}
+
+txpool_future_receive_time::txpool_future_receive_time()
+  : test_chain_unit_base()
+  , m_future_txids{crypto::null_hash, crypto::null_hash}
+  , m_expired_txid(crypto::null_hash)
+{
+  REGISTER_CALLBACK_METHOD(txpool_future_receive_time, set_future_receive_time);
+  REGISTER_CALLBACK_METHOD(txpool_future_receive_time, check_txpool);
+}
+
+bool txpool_future_receive_time::generate(std::vector<test_event_entry>& events)
+{
+  INIT_MEMPOOL_TEST();
+  GENERATE_ACCOUNT(alice_account);
+  GENERATE_ACCOUNT(carol_account);
+
+  MAKE_TX(events, tx_0, miner_account, bob_account, send_amount, blk_0r);
+  MAKE_TX(events, tx_1, miner_account, alice_account, send_amount, blk_0r);
+  MAKE_TX(events, tx_2, miner_account, carol_account, send_amount, blk_0r);
+  DO_CALLBACK(events, "set_future_receive_time");
+  DO_CALLBACK(events, "check_txpool");
+
+  return true;
+}
+
+bool txpool_future_receive_time::set_future_receive_time(cryptonote::core& c, size_t ev_index, const std::vector<test_event_entry>& events)
+{
+  cryptonote::Blockchain& blockchain = c.get_blockchain_storage();
+  m_future_txids[0] = cryptonote::get_transaction_hash(boost::get<cryptonote::transaction>(events.at(ev_index - 3)));
+  m_future_txids[1] = cryptonote::get_transaction_hash(boost::get<cryptonote::transaction>(events.at(ev_index - 2)));
+  m_expired_txid = cryptonote::get_transaction_hash(boost::get<cryptonote::transaction>(events.at(ev_index - 1)));
+
+  const uint64_t now = std::time(nullptr);
+  const auto set_receive_time = [&blockchain](const crypto::hash& txid, uint64_t receive_time)
+  {
+    cryptonote::txpool_tx_meta_t meta{};
+    if (!blockchain.get_txpool_tx_meta(txid, meta))
+      return false;
+    meta.receive_time = receive_time;
+    blockchain.update_txpool_tx(txid, meta);
+    return true;
+  };
+
+  cryptonote::LockedTXN lock(blockchain.get_db());
+  if (!set_receive_time(m_future_txids[0], now + 3600) ||
+      !set_receive_time(m_future_txids[1], now + 3600) ||
+      !set_receive_time(m_expired_txid, now - CRYPTONOTE_MEMPOOL_TX_LIVETIME - 1))
+  {
+    MERROR("Failed to update transaction pool metadata");
+    return false;
+  }
+  lock.commit();
+  return true;
+}
+
+bool txpool_future_receive_time::check_txpool(cryptonote::core& c, size_t /*ev_index*/, const std::vector<test_event_entry>& /*events*/)
+{
+  bool valid = true;
+  cryptonote::txpool_stats stats{};
+  if (!c.get_pool_transaction_stats(stats) || stats.txs_total != 3)
+  {
+    MERROR("Failed to get transaction pool statistics");
+    valid = false;
+  }
+
+  uint32_t histogram_txs = 0;
+  for (const cryptonote::txpool_histo& entry : stats.histo)
+    histogram_txs += entry.txs;
+  if (histogram_txs != stats.txs_total)
+  {
+    MERROR("Transaction pool histogram contains " << histogram_txs << " transactions, expected " << stats.txs_total);
+    valid = false;
+  }
+
+  c.on_idle();
+  for (const crypto::hash& txid : m_future_txids)
+  {
+    if (!c.pool_has_tx(txid))
+    {
+      MERROR("Transaction with a future receive time was removed from the pool");
+      valid = false;
+    }
+  }
+  if (c.pool_has_tx(m_expired_txid))
+  {
+    MERROR("Expired transaction was not removed from the pool");
+    valid = false;
+  }
+
+  stats = {};
+  if (!c.get_pool_transaction_stats(stats) || stats.txs_total != 2)
+  {
+    MERROR("Failed to get transaction pool statistics after cleanup");
+    valid = false;
+  }
+
+  histogram_txs = 0;
+  for (const cryptonote::txpool_histo& entry : stats.histo)
+    histogram_txs += entry.txs;
+  const uint64_t now = std::time(nullptr);
+  if (histogram_txs != stats.txs_total || stats.oldest > now)
+  {
+    MERROR("Invalid transaction pool statistics after cleanup");
+    valid = false;
+  }
+
+  return valid;
 }
 
 txpool_double_spend_base::txpool_double_spend_base()
@@ -245,7 +599,7 @@ bool txpool_double_spend_base::check_changed(cryptonote::core& c, const size_t e
   {
     std::vector<cryptonote::tx_info> infos{};
     std::vector<cryptonote::spent_key_image_info> key_images{};
-    if (!c.get_pool_transactions_and_spent_keys_info(infos, key_images, true) || infos.size() != m_all_hashes.size())
+    if (!c.get_pool_transactions_and_spent_keys_info(infos, key_images) || infos.size() != m_all_hashes.size())
     {
       MERROR("Unable to retrieve all txpool metadata");
       return false;
@@ -307,7 +661,7 @@ bool txpool_double_spend_base::check_changed(cryptonote::core& c, const size_t e
 
       if (!public_hashes.erase(hash))
       {
-        MERROR("An unexected transaction was returned from the public pool");
+        MERROR("An unexpected transaction was returned from the public pool");
         return false;
       }
     }
@@ -336,7 +690,7 @@ bool txpool_double_spend_base::check_changed(cryptonote::core& c, const size_t e
 
       if (!public_hashes.erase(hash))
       {
-        MERROR("An unexected transaction was returned from the public pool");
+        MERROR("An unexpected transaction was returned from the public pool");
         return false;
       }
     }
@@ -364,7 +718,7 @@ bool txpool_double_spend_base::check_changed(cryptonote::core& c, const size_t e
     {
       if (!all_hashes.erase(hash))
       {
-        MERROR("An unexected transaction was returned from the all pool");
+        MERROR("An unexpected transaction was returned from the all pool");
         return false;
       }
     }
@@ -553,7 +907,6 @@ bool txpool_double_spend_local::generate(std::vector<test_event_entry>& events) 
   SET_EVENT_VISITOR_SETT(events, 0);
   DO_CALLBACK(events, "timestamp_change_pause");
   events.push_back(tx_0);
-  DO_CALLBACK(events, "increase_broadcasted_tx_count");
   DO_CALLBACK(events, "check_txpool_spent_keys");
   DO_CALLBACK(events, "mark_timestamp_change");
   DO_CALLBACK(events, "check_new_broadcasted");
@@ -624,7 +977,6 @@ bool txpool_stem_loop::generate(std::vector<test_event_entry>& events) const
   DO_CALLBACK(events, "check_new_hidden");
   DO_CALLBACK(events, "timestamp_change_pause");
   events.push_back(tx_0);
-  DO_CALLBACK(events, "increase_broadcasted_tx_count");
   DO_CALLBACK(events, "check_txpool_spent_keys");
   DO_CALLBACK(events, "mark_timestamp_change");
   DO_CALLBACK(events, "check_new_broadcasted");

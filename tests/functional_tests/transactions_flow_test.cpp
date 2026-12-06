@@ -100,7 +100,7 @@ uint64_t get_money_in_first_transfers(const tools::wallet2::transfer_container& 
 {
   uint64_t summ = 0;
   size_t count = 0;
-  BOOST_FOREACH(const tools::wallet2::transfer_details& td, incoming_transfers)
+  for (const tools::wallet2::transfer_details& td : incoming_transfers)
   {
     summ += td.m_tx.vout[td.m_internal_output_index].amount;
     if(++count >= n_transfers)
@@ -159,7 +159,7 @@ bool transactions_flow_test(std::string& working_folder,
   epee::net_utils::http::http_simple_client http_client;
   COMMAND_RPC_STOP_MINING::request daemon1_req = AUTO_VAL_INIT(daemon1_req);
   COMMAND_RPC_STOP_MINING::response daemon1_rsp = AUTO_VAL_INIT(daemon1_rsp);
-  bool r = http_client.set_server(daemon_addr_a, boost::none) && net_utils::invoke_http_json("/stop_mine", daemon1_req, daemon1_rsp, http_client, std::chrono::seconds(10));
+  bool r = http_client.set_server(daemon_addr_a, std::nullopt) && net_utils::invoke_http_json("/stop_mine", daemon1_req, daemon1_rsp, http_client, std::chrono::seconds(10));
   CHECK_AND_ASSERT_MES(r, false, "failed to stop mining");
 
   COMMAND_RPC_START_MINING::request daemon_req = AUTO_VAL_INIT(daemon_req);
@@ -189,7 +189,7 @@ bool transactions_flow_test(std::string& working_folder,
     {
       //lets go!
       size_t count = 0;
-      BOOST_FOREACH(tools::wallet2::transfer_details& td, incoming_transfers)
+      for (const tools::wallet2::transfer_details& td : incoming_transfers)
       {
         cryptonote::transaction tx_s;
         bool r = do_send_money(w1, w1, 0, td.m_tx.vout[td.m_internal_output_index].amount - TEST_FEE, tx_s, 50);
@@ -278,14 +278,14 @@ bool transactions_flow_test(std::string& working_folder,
   {
     tools::wallet2::transfer_container tc;
     w2.get_transfers(tc);
-    BOOST_FOREACH(tools::wallet2::transfer_details& td, tc)
+    for (const tools::wallet2::transfer_details& td : tc)
     {
       auto it = txs.find(td.m_txid);
       CHECK_AND_ASSERT_MES(it != txs.end(), false, "transaction not found in local cache");
       it->second.m_received_count += 1;
     }
 
-    BOOST_FOREACH(auto& tx_pair, txs)
+    for (const auto& tx_pair : txs)
     {
       if(tx_pair.second.m_received_count != 1)
       {

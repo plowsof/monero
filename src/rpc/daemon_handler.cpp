@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_set>
 
 #include <boost/uuid/nil_generator.hpp>
 #include <boost/utility/string_ref.hpp>
@@ -51,6 +52,7 @@ constexpr auto restricted_histogram_cutoff = std::chrono::hours{3 * 24};
 constexpr size_t restricted_max_txs = 100;
 constexpr size_t restricted_max_key_images = 5000;
 constexpr size_t restricted_max_block_headers = 1000;
+constexpr size_t restricted_max_histogram_amounts = 100;
 }
 
 namespace cryptonote
@@ -139,7 +141,7 @@ namespace rpc
 
   void DaemonHandler::handle(const GetBlocksFast::Request& req, GetBlocksFast::Response& res)
   {
-    std::vector<std::pair<std::pair<blobdata, crypto::hash>, std::vector<std::pair<crypto::hash, blobdata> > > > blocks;
+    std::vector<std::pair<std::pair<blobdata, crypto::hash>, std::vector<std::tuple<crypto::hash, crypto::hash, blobdata> > > > blocks;
 
     if(!m_core.find_blockchain_supplement(req.start_height, req.block_ids, blocks, res.current_height, res.top_block_hash, res.start_height, req.prune, true, false, COMMAND_RPC_GET_BLOCKS_FAST_MAX_BLOCK_COUNT, COMMAND_RPC_GET_BLOCKS_FAST_MAX_TX_COUNT))
     {
@@ -198,8 +200,8 @@ namespace rpc
         bwt.transactions.back().pruned = req.prune;
 
         const bool parsed = req.prune ?
-          parse_and_validate_tx_base_from_blob(blob.second, bwt.transactions.back()) :
-          parse_and_validate_tx_from_blob(blob.second, bwt.transactions.back());
+          parse_and_validate_tx_base_from_blob(std::get<2>(blob), bwt.transactions.back()) :
+          parse_and_validate_tx_from_blob(std::get<2>(blob), bwt.transactions.back());
         if (!parsed)
         {
           res.blocks.clear();
@@ -281,25 +283,41 @@ namespace rpc
     // if any missing from blockchain, check in tx pool
     if (!missed_vec.empty())
     {
-      std::vector<cryptonote::transaction> pool_txs;
+      std::unordered_set<crypto::hash> missed_set(missed_vec.begin(), missed_vec.end());
+      missed_vec.assign(missed_set.begin(), missed_set.end());
+      std::vector<std::pair<crypto::hash, tx_memory_pool::tx_details>> pool_details;
 
-      m_core.get_pool_transactions(pool_txs);
+      m_core.get_pool_transactions_info(missed_vec, pool_details, false);
 
-      for (const auto& tx : pool_txs)
+      for (const auto& entry : pool_details)
       {
-        crypto::hash h = get_transaction_hash(tx);
+        const crypto::hash& h = entry.first;
+        const tx_memory_pool::tx_details& details = entry.second;
+        unprunable_summary_t tx_desc;
+        if (!get_transaction_unprunable_summary(details.tx_blob, tx_desc))
+        {
+          MERROR("Failed to parse tx from txpool");
+          continue;
+        }
+        // coinbase txes do not have signatures to prune, so they appear to be pruned if looking just at prunable data being empty
+        const bool pruned = tx_desc.unprunable_size == details.tx_blob.size() && !tx_desc.is_coinbase;
+        cryptonote::transaction tx;
+        if (!(pruned ? parse_and_validate_tx_base_from_blob(details.tx_blob, tx) : parse_and_validate_tx_from_blob(details.tx_blob, tx)))
+        {
+          MERROR("Failed to parse tx from txpool");
+          continue;
+        }
+        tx.set_hash(h);
 
-        auto itr = std::find(missed_vec.begin(), missed_vec.end(), h);
-
-        if (itr != missed_vec.end())
+        if (missed_set.erase(h))
         {
           found_hashes.push_back(h);
-          found_txs_vec.push_back(tx);
+          found_txs_vec.push_back(std::move(tx));
           heights.push_back(std::numeric_limits<uint64_t>::max());
           in_pool.push_back(true);
-          missed_vec.erase(itr);
         }
       }
+      missed_vec.assign(missed_set.begin(), missed_set.end());
     }
 
     for (size_t i=0; i < found_hashes.size(); i++)
@@ -378,7 +396,7 @@ namespace rpc
     std::string tx_blob;
     if(!epee::string_tools::parse_hexstr_to_binbuff(req.tx_as_hex, tx_blob))
     {
-      MERROR("[SendRawTxHex]: Failed to parse tx from hexbuff: " << req.tx_as_hex);
+      MERROR("[SendRawTxHex]: Failed to parse tx from hexbuff, input size: " << req.tx_as_hex.size());
       res.status = Message::STATUS_FAILED;
       res.error_details = "Invalid hex";
       return;
@@ -829,10 +847,17 @@ namespace rpc
       res.error_details = "Restricted RPC will not serve histograms on the whole blockchain. Use your own node.";
       return;
     }
+    if (m_restricted && amounts > restricted_max_histogram_amounts)
+    {
+      res.status = Message::STATUS_FAILED;
+      res.error_details = "Too many amounts requested in restricted mode";
+      return;
+    }
 
     using clock = std::chrono::system_clock;
-    const clock::time_point cutoff{std::chrono::seconds{req.recent_cutoff}};
-    if (m_restricted && clock::now() - cutoff > restricted_histogram_cutoff)
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(clock::now().time_since_epoch());
+    const std::uint64_t oldest_cutoff = std::chrono::seconds{now - restricted_histogram_cutoff}.count();
+    if (m_restricted && req.recent_cutoff > 0 && req.recent_cutoff < oldest_cutoff)
     {
       res.status = Message::STATUS_FAILED;
       res.error_details = "Recent cutoff is too old";

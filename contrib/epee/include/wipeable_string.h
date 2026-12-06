@@ -28,7 +28,7 @@
 
 #pragma once
 
-#include <boost/optional/optional.hpp>
+#include <optional>
 #include <stddef.h>
 #include <vector>
 #include <string>
@@ -65,7 +65,7 @@ namespace epee
     bool empty() const noexcept { return buffer.empty(); }
     void trim();
     void split(std::vector<wipeable_string> &fields) const;
-    boost::optional<wipeable_string> parse_hexstr() const;
+    std::optional<wipeable_string> parse_hexstr() const;
     template<typename T> inline bool hex_to_pod(T &pod) const;
     template<typename T> inline bool hex_to_pod(tools::scrubbed<T> &pod) const { return hex_to_pod(unwrap(pod)); }
     void resize(size_t sz);
@@ -75,6 +75,8 @@ namespace epee
     bool operator!=(const wipeable_string &other) const noexcept { return buffer != other.buffer; }
     wipeable_string &operator=(wipeable_string &&other);
     wipeable_string &operator=(const wipeable_string &other);
+    char& at(size_t idx);
+    const char& at(size_t idx) const;
 
   private:
     void grow(size_t sz, size_t reserved = 0);
@@ -88,7 +90,7 @@ namespace epee
     static_assert(std::is_pod<T>::value, "expected pod type");
     if (size() != sizeof(T) * 2)
       return false;
-    boost::optional<epee::wipeable_string> blob = parse_hexstr();
+    std::optional<epee::wipeable_string> blob = parse_hexstr();
     if (!blob)
       return false;
     if (blob->size() != sizeof(T))

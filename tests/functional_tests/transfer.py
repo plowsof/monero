@@ -29,6 +29,7 @@
 # THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import json
+import time
 import util_resources
 import pprint
 from deepdiff import DeepDiff
@@ -90,6 +91,7 @@ class TransferTest():
         self.check_background_sync_reorg_recovery()
         self.check_subaddress_lookahead()
         self.check_pool_scanner()
+        self.check_transfer_by_txid_all_accounts()
 
     def reset(self):
         print('Resetting blockchain')
@@ -203,6 +205,13 @@ class TransferTest():
         assert e.address == '42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm'
         assert e.double_spend_seen == False
         assert not 'confirmations' in e or e.confirmations == 0
+        assert e.change_amount > 0
+
+        res = self.wallet[0].get_transfer_by_txid(txid)
+        assert len(res.transfers) == 1
+        assert res.transfers[0] == res.transfer
+        assert res.transfer.type == 'pending'
+        assert res.transfer.change_amount == e.change_amount
 
         running_balances[0] -= fee
 
@@ -213,6 +222,9 @@ class TransferTest():
 
         daemon.generateblocks('42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm', 1)
         res = daemon.getlastblockheader()
+        coinbase_sum = daemon.get_coinbase_tx_sum(height, 1)
+        assert coinbase_sum.fee_amount == fee
+        assert coinbase_sum.emission_amount + coinbase_sum.fee_amount == res.block_header.reward
         running_balances[0] += res.block_header.reward
         self.wallet[0].refresh()
 
@@ -234,6 +246,7 @@ class TransferTest():
         assert e.address == '42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm'
         assert e.double_spend_seen == False
         assert e.confirmations == 1
+        assert e.change_amount > 0
 
         res = self.wallet[0].get_height()
         wallet_height = res.height
@@ -255,6 +268,7 @@ class TransferTest():
         assert t.address == '42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm'
         assert t.double_spend_seen == False
         assert t.confirmations == 1
+        assert t.change_amount == e.change_amount
 
         res = self.wallet[0].get_balance()
         assert res.balance == running_balances[0]
@@ -634,6 +648,19 @@ class TransferTest():
         assert tx.in_pool
         assert not tx.double_spend_seen
 
+        self.wallet[1].refresh()
+        incoming = [entry for entry in self.wallet[1].get_transfers(refresh_pool = False).pool
+                    if entry.txid == txes[0][0]]
+        assert len(incoming) == 1
+        assert not incoming[0].double_spend_seen
+        pool_tx = [entry for entry in daemon.get_transaction_pool().transactions
+                   if entry.id_hash == txes[0][0]]
+        assert len(pool_tx) == 1
+        time.sleep(1.1)
+        baseline = daemon.get_blocks_fast(0, [], requested_info = 2)
+        assert baseline.pool_info_extent == 2
+        assert baseline.daemon_time > pool_tx[0].receive_time
+
         res = daemon.send_raw_transaction(txes[1][1])
         assert res.not_relayed == False
         assert res.low_mixin == False
@@ -650,6 +677,18 @@ class TransferTest():
         tx = [tx for tx in res.txs if tx.tx_hash == txes[0][0]][0]
         assert tx.in_pool
         assert tx.double_spend_seen
+
+        delta = daemon.get_blocks_fast(0, [], requested_info = 2,
+                                       pool_info_since = baseline.daemon_time)
+        delta_update = [entry for entry in delta.get('added_pool_txs', [])
+                        if entry.tx_hash.hex() == txes[0][0] and entry.double_spend_seen]
+        self.wallet[1].refresh()
+        incoming = [entry for entry in self.wallet[1].get_transfers(refresh_pool = False).pool
+                    if entry.txid == txes[0][0]]
+        assert len(incoming) == 1
+        assert delta.pool_info_extent == 1
+        assert delta_update
+        assert incoming[0].double_spend_seen
 
     def sweep_dust(self):
         print("Sweeping dust")
@@ -684,6 +723,8 @@ class TransferTest():
         res = self.wallet[0].sweep_single('44Kbx4sJ7JDRDV5aAhLJzQCjDz2ViLRduE3ijDZu3osWKBjMGkV1XPk4pfDUMqt1Aiezvephdqm6YD19GKFD9ZcXVUTp6BW', key_image = ki)
         assert len(res.tx_hash) == 64
         tx_hash = res.tx_hash
+        # Avoid racing the txpool relay state update before checking spent status
+        time.sleep(0.1)
         res = daemon.is_key_image_spent([ki])
         assert len(res.spent_status) == 1
         assert res.spent_status[0] == 2
@@ -969,6 +1010,14 @@ class TransferTest():
             assert tx.amount == amount
             assert tx.fee == fee
             assert receiver_wallet.get_balance().balance == expected_receiver_balance
+
+        print('Checking cached pool transfers without daemon access')
+        receiver_wallet.set_daemon('127.0.0.1:0', trusted = True)
+        try:
+            res = receiver_wallet.get_transfers(pool = True, refresh_pool = False)
+            assert len(res.pool) == 1 and res.pool[0].txid == txid
+        finally:
+            receiver_wallet.set_daemon('127.0.0.1:18180', trusted = True)
 
         # mine the tx
         height = daemon.generateblocks(dst['address'], 1).height
@@ -1577,6 +1626,11 @@ class TransferTest():
         assert balance_info_0_999['blocks_to_unlock'] == 9
         assert balance_info_0_999['time_to_unlock'] == 0
 
+        selected = self.wallet[0].get_balance(address_indices = [0, 998, 999])['per_subaddress']
+        selected = {info['address_index']: info for info in selected}
+        assert selected[998]['balance'] == selected[998]['num_unspent_outputs'] == 0
+        assert selected[999] == balance_info_0_999
+
     def check_pool_scanner(self):
         daemon = Daemon()
 
@@ -1633,6 +1687,95 @@ class TransferTest():
         restore_wallet(self.wallet[1], seeds[1])
         self.wallet[1].refresh()
         self.wallet[0].refresh()
+
+    def check_transfer_by_txid_all_accounts(self):
+        print('Checking transfer lookup across accounts')
+
+        daemon = Daemon()
+        account = self.wallet[1].create_account('second account')
+        assert account.account_index == 1
+
+        def check_all_account_balances():
+            for strict in (False, True):
+                first = self.wallet[1].get_balance(account_index = 0, strict = strict)
+                second = self.wallet[1].get_balance(account_index = 1, strict = strict)
+                all_accounts = self.wallet[1].get_balance(account_index = 1, address_indices = [999], all_accounts = True, strict = strict)
+                assert all_accounts.balance == first.balance + second.balance
+                assert all_accounts.unlocked_balance == first.unlocked_balance + second.unlocked_balance
+                assert all_accounts.blocks_to_unlock == max(first.blocks_to_unlock, second.blocks_to_unlock)
+                assert all_accounts.time_to_unlock == max(first.time_to_unlock, second.time_to_unlock)
+                assert all_accounts.get('per_subaddress', []) == first.get('per_subaddress', []) + second.get('per_subaddress', [])
+
+        dst = {'address': account.address, 'amount': 100000000000}
+        incoming_txid = self.wallet[0].transfer([dst]).tx_hash
+        self.wallet[1].refresh()
+        check_all_account_balances()
+
+        def check_transfer(txid, expected_type):
+            try:
+                self.wallet[1].get_transfer_by_txid(txid)
+            except AssertionError as e:
+                assert e.args[0]['error']['code'] == -8
+            else:
+                assert False, 'default lookup found a transfer in another account'
+
+            indexed = self.wallet[1].get_transfer_by_txid(txid, account_index = 1)
+            all_accounts = self.wallet[1].get_transfer_by_txid(txid, all_accounts = True)
+            assert len(indexed.transfers) > 0
+            assert indexed.transfers == all_accounts.transfers
+            assert all_accounts.transfer == all_accounts.transfers[0]
+            assert any(transfer.type == expected_type for transfer in all_accounts.transfers)
+            assert all(transfer.subaddr_index.major == 1 for transfer in all_accounts.transfers)
+
+        check_transfer(incoming_txid, 'pool')
+
+        daemon.generateblocks('42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm', 10)
+        self.wallet[1].refresh()
+        check_all_account_balances()
+        check_transfer(incoming_txid, 'in')
+
+        assert self.wallet[1].get_balance(account_index = 1).unlocked_balance >= 50000000000
+        dst = {'address': self.wallet[0].get_address().address, 'amount': 50000000000}
+        outgoing_txid = self.wallet[1].transfer([dst], account_index = 1).tx_hash
+        check_all_account_balances()
+        check_transfer(outgoing_txid, 'pending')
+
+        daemon.generateblocks('42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm', 1)
+        self.wallet[1].refresh()
+        check_transfer(outgoing_txid, 'out')
+
+        destinations = [
+            {'address': self.wallet[1].get_address(account_index = 0).address, 'amount': 50000000000},
+            {'address': account.address, 'amount': 50000000000},
+        ]
+        txid = self.wallet[0].transfer(destinations).tx_hash
+        self.wallet[1].refresh()
+        account_0 = self.wallet[1].get_transfer_by_txid(txid)
+        account_1 = self.wallet[1].get_transfer_by_txid(txid, account_index = 1)
+        all_accounts = self.wallet[1].get_transfer_by_txid(txid, all_accounts = True)
+        assert len(account_0.transfers) == len(account_1.transfers) == 1
+        assert len(all_accounts.transfers) == 2
+        assert set(transfer.subaddr_index.major for transfer in all_accounts.transfers) == {0, 1}
+        assert account_0.transfers[0] in all_accounts.transfers
+        assert account_1.transfers[0] in all_accounts.transfers
+
+        daemon.generateblocks('42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm', 1)
+        self.wallet[1].refresh()
+        account_0 = self.wallet[1].incoming_transfers()
+        account_1 = self.wallet[1].incoming_transfers(account_index = 1)
+        all_accounts = self.wallet[1].incoming_transfers(account_index = 99, subaddr_indices = [999], all_accounts = True)
+        def output_key(transfer):
+            return (transfer.tx_hash, transfer.pubkey, transfer.subaddr_index.major, transfer.subaddr_index.minor)
+        assert {output_key(t) for t in all_accounts.transfers} == {output_key(t) for t in account_0.transfers + account_1.transfers}
+        assert any(t.tx_hash == txid and t.subaddr_index.major == 0 for t in all_accounts.transfers)
+        assert any(t.tx_hash == txid and t.subaddr_index.major == 1 for t in all_accounts.transfers)
+        addresses = self.wallet[1].get_address(all_accounts = True).addresses
+        assert all(any(a.account_index == major and a.address_index == 0 and a.used for a in addresses) for major in (0, 1))
+        unused = self.wallet[1].create_address(account_index = 0).address
+        addresses = self.wallet[1].get_address(account_index = 0).addresses
+        assert any(a.address_index == 0 and a.used for a in addresses)
+        assert any(a.address == unused and not a.used for a in addresses)
+        assert self.wallet[1].get_address(account_index = 0, subaddresses = [0]).addresses[0].used
 
 if __name__ == '__main__':
     TransferTest().run_test()

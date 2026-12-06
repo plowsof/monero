@@ -33,37 +33,39 @@
 #pragma once
 
 #include <boost/asio/post.hpp>
-#include <boost/foreach.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/placeholders.hpp>
+#include <boost/asio/ip/v6_only.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/chrono.hpp>
 #include <boost/utility/value_init.hpp>
 #include <boost/asio/bind_executor.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/date_time/posix_time/posix_time.hpp> // TODO
-#include <boost/thread/condition_variable.hpp> // TODO
+#include <boost/date_time/posix_time/posix_time.hpp>
+#include <boost/thread/condition_variable.hpp>
 #include <boost/make_shared.hpp>
 #include <boost/thread.hpp>
-#include "warnings.h"
 #include "string_tools_lexical.h"
 #include "misc_language.h"
 #include "net/abstract_tcp_server2.h"
+#include "scope_guard.h"
 
-#include <sstream>
-#include <iomanip>
 #include <algorithm>
 #include <functional>
 #include <random>
+#include <cstring>
 
 #undef MONERO_DEFAULT_LOG_CATEGORY
 #define MONERO_DEFAULT_LOG_CATEGORY "net"
 
 #define AGGRESSIVE_TIMEOUT_THRESHOLD 120 // sockets
-#define NEW_CONNECTION_TIMEOUT_LOCAL 1200000 // 2 minutes
+#define NEW_CONNECTION_TIMEOUT_LOCAL 1200000 // 20 minutes
 #define NEW_CONNECTION_TIMEOUT_REMOTE 10000 // 10 seconds
 #define DEFAULT_TIMEOUT_MS_LOCAL 1800000 // 30 minutes
 #define DEFAULT_TIMEOUT_MS_REMOTE 300000 // 5 minutes
 #define TIMEOUT_EXTRA_MS_PER_BYTE 0.2
+#define RPC_TIMEOUT_LAG_MS 1000 // 1 second
 
 
 namespace epee
@@ -77,6 +79,21 @@ namespace net_utils
     return *ptr;
   }
 
+  namespace detail
+  {
+    inline unsigned get_per_ip_timeout_shift(const connection_basic_shared_state&, const network_address&, unsigned shift)
+    {
+      return shift;
+    }
+
+    template<typename T>
+    auto get_per_ip_timeout_shift(T& state, const network_address& address, unsigned shift)
+      -> decltype(state.get_timeout_shift(address, shift))
+    {
+      return state.get_timeout_shift(address, shift);
+    }
+  } // namespace detail
+
   /************************************************************************/
   /*                                                                      */
   /************************************************************************/
@@ -86,7 +103,8 @@ namespace net_utils
     static std::mutex hosts_mutex;
     std::lock_guard<std::mutex> guard(hosts_mutex);
     static std::map<std::string, unsigned int> hosts;
-    unsigned int &val = hosts[m_host];
+    auto it = hosts.emplace(m_host, 0).first;
+    unsigned int &val = it->second;
     if (delta > 0)
       MTRACE("New connection from host " << m_host << ": " << val);
     else if (delta < 0)
@@ -94,7 +112,9 @@ namespace net_utils
     CHECK_AND_ASSERT_THROW_MES(delta >= 0 || val >= (unsigned)-delta, "Count would go negative");
     CHECK_AND_ASSERT_THROW_MES(delta <= 0 || val <= std::numeric_limits<unsigned int>::max() - (unsigned)delta, "Count would wrap");
     val += delta;
-    return val;
+    const unsigned int ret = val;
+    if (ret == 0) hosts.erase(it);
+    return ret;
   }
 
   template<typename T>
@@ -107,10 +127,13 @@ namespace net_utils
       std::min(std::max(count, 1u) - 1, 8u) :
       0
     );
+    const unsigned scaled_shift = detail::get_per_ip_timeout_shift(
+      static_cast<shared_state&>(connection_basic::get_state()), get_context().m_remote_address, shift
+    );
     return (
       m_local ?
-      std::chrono::milliseconds(DEFAULT_TIMEOUT_MS_LOCAL >> shift) :
-      std::chrono::milliseconds(DEFAULT_TIMEOUT_MS_REMOTE >> shift)
+      std::chrono::milliseconds(DEFAULT_TIMEOUT_MS_LOCAL >> scaled_shift) :
+      std::chrono::milliseconds(DEFAULT_TIMEOUT_MS_REMOTE >> scaled_shift)
     );
   }
 
@@ -188,8 +211,22 @@ namespace net_utils
         else if (m_state.status == status_t::TERMINATING)
           on_terminating();
       }
-      else if (m_state.status == status_t::RUNNING)
-        interrupt();
+      else if (m_state.status == status_t::RUNNING) {
+        // Timing out cannot stop a handler. A pending write gets one renewal for
+        // an active handler or a delayed callback until a write completes.
+        const bool pending = !m_state.data.write.queue.empty();
+        if (m_connection_type == e_connection_type_RPC && (!pending ? m_state.socket.handle_read :
+            !m_state.data.write.timeout_extended && (m_state.socket.handle_read ||
+              std::chrono::steady_clock::now() - m_timers.general.expiry() >
+                std::chrono::milliseconds{RPC_TIMEOUT_LAG_MS}))) {
+          m_state.data.write.timeout_extended = pending;
+          start_timer(std::chrono::milliseconds(
+            m_local ? NEW_CONNECTION_TIMEOUT_LOCAL : NEW_CONNECTION_TIMEOUT_REMOTE
+          ) + get_timeout_from_bytes_read(m_state.data.write.total_bytes));
+        }
+        else
+          interrupt();
+      }
       else if (m_state.status == status_t::INTERRUPTED)
         terminate();
     };
@@ -369,9 +406,9 @@ namespace net_utils
         {
           m_state.stat.in.throttle.handle_trafic_exact(bytes_transferred);
           const auto speed = m_state.stat.in.throttle.get_current_speed();
-          m_conn_context.m_current_speed_down = speed;
-          m_conn_context.m_max_speed_down = std::max(
-            m_conn_context.m_max_speed_down,
+          get_context().m_current_speed_down = speed;
+          get_context().m_max_speed_down = std::max(
+            get_context().m_max_speed_down,
             speed
           );
           if (speed_limit_is_enabled()) {
@@ -382,9 +419,13 @@ namespace net_utils
             ).handle_trafic_exact(bytes_transferred);
           }
           connection_basic::logger_handle_net_read(bytes_transferred);
-          m_conn_context.m_last_recv = time(NULL);
-          m_conn_context.m_recv_cnt += bytes_transferred;
-          start_timer(get_timeout_from_bytes_read(bytes_transferred), true);
+          get_context().m_last_recv = time(NULL);
+          get_context().m_recv_cnt += bytes_transferred;
+          // Preserve RPC write deadlines overdue by a worker delay so reads cannot hide it.
+          if (m_connection_type != e_connection_type_RPC || m_state.data.write.queue.empty() ||
+              m_timers.general.expiry() + std::chrono::milliseconds{RPC_TIMEOUT_LAG_MS} >
+                std::chrono::steady_clock::now())
+            start_timer(get_timeout_from_bytes_read(bytes_transferred), true);
         }
         handle_read(bytes_transferred);
       }
@@ -427,7 +468,7 @@ namespace net_utils
       [this, self, bytes_transferred]{
         bool success = false;
         TRY_ENTRY();
-        success = m_handler.handle_recv(
+        success = get_protocol_handler().handle_recv(
           reinterpret_cast<char *>(m_state.data.read.buffer.data()),
           bytes_transferred
         );
@@ -545,9 +586,9 @@ namespace net_utils
         {
           m_state.stat.out.throttle.handle_trafic_exact(bytes_transferred);
           const auto speed = m_state.stat.out.throttle.get_current_speed();
-          m_conn_context.m_current_speed_up = speed;
-          m_conn_context.m_max_speed_down = std::max(
-            m_conn_context.m_max_speed_down,
+          get_context().m_current_speed_up = speed;
+          get_context().m_max_speed_up = std::max(
+            get_context().m_max_speed_up,
             speed
           );
           if (speed_limit_is_enabled()) {
@@ -558,17 +599,18 @@ namespace net_utils
             ).handle_trafic_exact(bytes_transferred);
           }
           connection_basic::logger_handle_net_write(bytes_transferred);
-          m_conn_context.m_last_send = time(NULL);
-          m_conn_context.m_send_cnt += bytes_transferred;
+          get_context().m_last_send = time(NULL);
+          get_context().m_send_cnt += bytes_transferred;
 
-          start_timer(get_default_timeout(), true);
+          m_state.data.write.timeout_extended = false;
+          m_state.data.write.reply_extended = false;
+          start_timer(get_default_timeout(), m_connection_type != e_connection_type_RPC);
         }
         const std::size_t byte_count = m_state.data.write.queue.back().size();
         assert(bytes_transferred == byte_count);
         m_state.data.write.queue.pop_back();
         m_state.data.write.total_bytes -=
           std::min(m_state.data.write.total_bytes, byte_count);
-        m_state.condition.notify_all();
         if (m_state.data.write.queue.empty() && m_state.socket.shutdown_read) {
           // All writes have been sent and reads shutdown already, connection can be closed
           interrupt();
@@ -587,19 +629,22 @@ namespace net_utils
         boost::asio::bind_executor(m_strand, on_write)
       );
     else
+    {
+      const auto buf = boost::asio::buffer(
+        m_state.data.write.queue.back().data(),
+        m_state.data.write.queue.back().size()
+      );
       boost::asio::post(
         m_strand,
-        [this, self, on_write]{
+        [this, self, on_write, buf]{
           boost::asio::async_write(
             connection_basic::socket_,
-            boost::asio::buffer(
-              m_state.data.write.queue.back().data(),
-              m_state.data.write.queue.back().size()
-            ),
+            buf,
             boost::asio::bind_executor(m_strand, on_write)
           );
         }
       );
+    }
   }
 
   template<typename T>
@@ -677,7 +722,7 @@ namespace net_utils
       return;
     m_state.protocol.wait_release = true;
     m_state.lock.unlock();
-    m_handler.release_protocol();
+    get_protocol_handler().release_protocol();
     m_state.lock.lock();
     m_state.protocol.wait_release = false;
     m_state.protocol.released = true;
@@ -825,23 +870,9 @@ namespace net_utils
     if (std::numeric_limits<std::size_t>::max() - m_state.data.write.total_bytes < message.size())
       return false;
 
-    // Wait for the write queue to fall below the max. If it doesn't after a
-    // randomized delay, drop the connection.
-    auto wait_consume = [this] {
-      auto random_delay = []{
-        using engine = std::mt19937;
-        std::random_device dev;
-        std::seed_seq::result_type rand[
-          engine::state_size // Use complete bit space
-        ]{};
-        std::generate_n(rand, engine::state_size, std::ref(dev));
-        std::seed_seq seed(rand, rand + engine::state_size);
-        engine rng(seed);
-        return std::chrono::milliseconds(
-          std::uniform_int_distribution<>(5000, 6000)(rng)
-        );
-      };
-
+    // Do not park an io_context worker waiting for the write queue to drain:
+    // all workers could be sending, leaving none to complete the writes.
+    auto check_send_queue = [this] {
       // The bytes check intentionally does not include incoming message size.
       // This allows for a soft overflow; a single http response will never fail
       // this check, but multiple responses could. Clients can avoid this case
@@ -850,67 +881,53 @@ namespace net_utils
       if (m_state.data.write.queue.size() <= ABSTRACT_SERVER_SEND_QUE_MAX_COUNT &&
           m_state.data.write.total_bytes <= static_cast<shared_state&>(connection_basic::get_state()).response_soft_limit)
         return true;
-      m_state.data.write.wait_consume = true;
-      bool success = m_state.condition.wait_for(
-        m_state.lock,
-        random_delay(),
-        [this]{
-          return (
-            m_state.status != status_t::RUNNING ||
-            (
-              m_state.data.write.queue.size() <=
-                ABSTRACT_SERVER_SEND_QUE_MAX_COUNT &&
-              m_state.data.write.total_bytes <=
-                static_cast<shared_state&>(connection_basic::get_state()).response_soft_limit
-            )
-          );
-        }
-      );
-      m_state.data.write.wait_consume = false;
-      if (!success) {
-        terminate_async();
-        return false;
-      }
-      else
-        return m_state.status == status_t::RUNNING;
-    };
-    auto wait_sender = [this] {
-      m_state.condition.wait(
-        m_state.lock,
-        [this] {
-          return (
-            m_state.status != status_t::RUNNING ||
-            !m_state.data.write.wait_consume
-          );
-        }
-      );
-      return m_state.status == status_t::RUNNING;
-    };
-    if (!wait_sender())
+
+      MWARNING("Connection " << get_context().m_connection_id << " tripped write limit, terminating");
+      terminate_async();
       return false;
-    constexpr size_t CHUNK_SIZE = 32 * 1024;
+    };
+    /* CHUNK_SIZE indirectly caps outgoing to 128 * 1024 * 1000
+     (ABSTRACT_SERVER_SEND_QUE_MAX_COUNT). The "soft" limit total is currently
+     100 MiB (ABSTRACT_SERVER_SEND_QUE_MAX_BYTES_DEFAULT). These values will
+     need to be re-visited alongside block limit increases. */
+    constexpr size_t CHUNK_SIZE = 128 * 1024;
     if (m_connection_type == e_connection_type_RPC ||
       message.size() <= 2 * CHUNK_SIZE
     ) {
-      if (!wait_consume())
+      if (!check_send_queue())
         return false;
       const std::size_t byte_count = message.size();
+      const bool pending = !m_state.data.write.queue.empty();
       m_state.data.write.queue.emplace_front(std::move(message));
       m_state.data.write.total_bytes += byte_count;
+      if (m_connection_type == e_connection_type_RPC && !(pending && m_state.data.write.reply_extended)) {
+        // A slow handler can leave an overdue timer when all workers are busy.
+        // Replies queued behind a pending write get one grant until a write completes.
+        m_state.data.write.reply_extended = pending;
+        const duration_t base = std::chrono::milliseconds(
+          m_local ? NEW_CONNECTION_TIMEOUT_LOCAL : NEW_CONNECTION_TIMEOUT_REMOTE
+        );
+        const duration_t left = m_timers.general.expiry() - std::chrono::steady_clock::now();
+        start_timer(std::max(left, duration_t{}) + base + get_timeout_from_bytes_read(m_state.data.write.total_bytes));
+      }
       start_write();
     }
     else {
+      std::size_t soft_limit = 0;
+      const scope_guard scope_exit_handler([&soft_limit, this] {
+        m_state.data.write.total_bytes += soft_limit;
+      });
+
       while (!message.empty()) {
-        if (!wait_consume())
+        if (!check_send_queue())
           return false;
         m_state.data.write.queue.emplace_front(
           message.take_slice(CHUNK_SIZE)
         );
-        m_state.data.write.total_bytes += m_state.data.write.queue.front().size();
+        soft_limit += m_state.data.write.queue.front().size();
         start_write();
       }
     }
-    m_state.condition.notify_all();
     return true;
   }
 
@@ -918,9 +935,21 @@ namespace net_utils
   bool connection<T>::start_internal(
     bool is_income,
     bool is_multithreaded,
-    boost::optional<network_address> real_remote
+    std::optional<network_address> real_remote,
+    std::string initial_data,
+    t_connection_context* context_out
   )
   {
+    if (initial_data.size() > m_state.data.read.buffer.size())
+    {
+      MERROR("initial_data (" << initial_data.size() << " bytes) exceeds read buffer size");
+      return false;
+    }
+    if (!initial_data.empty() && is_income && get_ssl_support() != epee::net_utils::ssl_support_t::e_ssl_support_disabled)
+    {
+      MERROR("initial_data is not supported for an inbound connection with SSL enabled");
+      return false;
+    }
     std::unique_lock<std::mutex> guard(m_state.lock);
     if (m_state.status != status_t::TERMINATED)
       return false;
@@ -980,7 +1009,7 @@ namespace net_utils
     if (ec.value())
       return false;
     connection_basic::m_is_multithreaded = is_multithreaded;
-    m_conn_context.set_details(
+    get_context().set_details(
       boost::uuids::random_generator()(),
       *real_remote,
       is_income,
@@ -1004,16 +1033,30 @@ namespace net_utils
     );
     m_state.protocol.wait_init = true;
     guard.unlock();
-    m_handler.after_init_connection();
+    static_cast<shared_state&>(connection_basic::get_state()).after_init_connection(connection<T>::shared_from_this());
     guard.lock();
     m_state.protocol.wait_init = false;
     m_state.protocol.initialized = true;
+    // Copy before reading starts. After that, handlers on other threads may write the context.
+    if (context_out)
+      *context_out = get_context();
+    // Account for this connection in the RPC limits without extending its timer.
+    if (m_state.status == status_t::RUNNING && m_connection_type == e_connection_type_RPC)
+      start_timer(duration_t{}, true);
     if (m_state.status == status_t::INTERRUPTED)
       on_interrupted();
     else if (m_state.status == status_t::TERMINATING)
       on_terminating();
     else if (!is_income || !m_state.ssl.enabled)
-      start_read();
+    {
+      if (initial_data.empty()) start_read();
+      else
+      {
+        // treat initial_data as already read from the socket
+        std::memcpy(m_state.data.read.buffer.data(), initial_data.data(), initial_data.size());
+        handle_read(initial_data.size());
+      }
+    }
     else
       start_handshake();
     return true;
@@ -1048,13 +1091,13 @@ namespace net_utils
     t_connection_context&& initial
   ):
     connection_basic(io_context, std::move(socket), shared_state, ssl_support),
-    m_handler(this, *shared_state, m_conn_context),
+    service_endpoint<T>(check_and_get(shared_state)),
     m_connection_type(connection_type),
     m_io_context{io_context},
-    m_conn_context(std::move(initial)),
     m_strand{m_io_context},
     m_timers{m_io_context}
   {
+    get_context() = std::move(initial);
   }
 
   template<typename T>
@@ -1083,10 +1126,12 @@ namespace net_utils
   bool connection<T>::start(
     bool is_income,
     bool is_multithreaded,
-    network_address real_remote
+    network_address real_remote,
+    std::string initial_data,
+    t_connection_context* context_out
   )
   {
-    return start_internal(is_income, is_multithreaded, real_remote);
+    return start_internal(is_income, is_multithreaded, real_remote, std::move(initial_data), context_out);
   }
 
   template<typename T>
@@ -1109,7 +1154,7 @@ namespace net_utils
       " connection type " << std::to_string(m_connection_type) <<
       " " << connection_basic::socket().local_endpoint().address().to_string() <<
       ":" << connection_basic::socket().local_endpoint().port() <<
-      " <--> " << m_conn_context.m_remote_address.str() <<
+      " <--> " << get_context().m_remote_address.str() <<
       " (via " << address << ":" << port << ")"
     );
   }
@@ -1121,9 +1166,9 @@ namespace net_utils
   }
 
   template<typename T>
-  bool connection<T>::cancel()
+  bool connection<T>::cancel(const bool wait_for_shutdown)
   {
-    return close(false);
+    return close(wait_for_shutdown);
   }
 
   template<typename T>
@@ -1142,7 +1187,9 @@ namespace net_utils
   bool connection<T>::close(const bool wait_for_shutdown)
   {
     std::lock_guard<std::mutex> guard(m_state.lock);
-    if (m_state.status != status_t::RUNNING)
+    if (m_state.status == status_t::TERMINATED || m_state.status == status_t::WASTED)
+      return true;
+    if (!wait_for_shutdown && m_state.status != status_t::RUNNING)
       return false;
     terminate_async();
 
@@ -1156,7 +1203,7 @@ namespace net_utils
     // stopping the server, we don't want the io_context to stop before the shutdown sequence completes, since we
     // execute terminate inside m_strand. So we wait for the connection's shutdown sequence to complete before stopping
     // the io_context.
-    MDEBUG("Waiting for connection " << m_conn_context.m_connection_id << " to shutdown, current state: " << m_state.status);
+    MDEBUG("Waiting for connection " << get_context().m_connection_id << " to shutdown, current state: " << m_state.status);
     const bool shutdown = m_state.condition.wait_for(
       m_state.lock,
       std::chrono::seconds(5),
@@ -1167,9 +1214,9 @@ namespace net_utils
       }
     );
     if (shutdown)
-      MDEBUG("Shut down connection " << m_conn_context.m_connection_id);
+      MDEBUG("Shut down connection " << get_context().m_connection_id);
     else
-      MERROR("Connection " << m_conn_context.m_connection_id << " did not shut down");
+      MERROR("Connection " << get_context().m_connection_id << " did not shut down");
 
     return shutdown;
   }
@@ -1198,7 +1245,7 @@ namespace net_utils
     ++m_state.protocol.wait_callback;
     boost::asio::post(connection_basic::strand_, [this, self]{
       TRY_ENTRY();
-      m_handler.handle_qued_callback();
+      get_protocol_handler().handle_qued_callback();
       CATCH_ENTRY_SWALLOW_EX("m_handler.handle_qued_callback");
       std::lock_guard<std::mutex> guard(m_state.lock);
       --m_state.protocol.wait_callback;
@@ -1214,31 +1261,6 @@ namespace net_utils
   typename connection<T>::io_context_t &connection<T>::get_io_context()
   {
     return m_io_context;
-  }
-
-  template<typename T>
-  bool connection<T>::add_ref()
-  {
-    try {
-      auto self = connection<T>::shared_from_this();
-      std::lock_guard<std::mutex> guard(m_state.lock);
-      this->self = std::move(self);
-      ++m_state.protocol.reference_counter;
-      return true;
-    }
-    catch (boost::bad_weak_ptr &exception) {
-      return false;
-    }
-  }
-
-  template<typename T>
-  bool connection<T>::release()
-  {
-    connection_ptr self;
-    std::lock_guard<std::mutex> guard(m_state.lock);
-    if (!(--m_state.protocol.reference_counter))
-      self = std::move(this->self);
-    return true;
   }
 
   template<typename T>
@@ -1288,7 +1310,7 @@ namespace net_utils
   template<class t_protocol_handler>
   boosted_tcp_server<t_protocol_handler>::~boosted_tcp_server()
   {
-    this->send_stop_signal();
+    send_stop_signal();
     timed_wait_server_stop(10000);
   }
   //---------------------------------------------------------------------------------
@@ -1351,7 +1373,7 @@ namespace net_utils
       MERROR("Failed to bind IPv4: " << ipv4_failed);
       if (require_ipv4)
       {
-        throw std::runtime_error("Failed to bind IPv4 (set to required)");
+        throw std::runtime_error("Failed to bind IPv4 (set to required): " + ipv4_failed);
       }
     }
 
@@ -1383,6 +1405,8 @@ namespace net_utils
       catch (const std::exception &e)
       {
         ipv6_failed = e.what();
+        boost::system::error_code ignored;
+        acceptor_ipv6.close(ignored);
       }
     }
 
@@ -1391,7 +1415,7 @@ namespace net_utils
         MERROR("Failed to bind IPv6: " << ipv6_failed);
         if (ipv4_failed != "")
         {
-          throw std::runtime_error("Failed to bind IPv4 and IPv6");
+          throw std::runtime_error("Failed to bind IPv4 and IPv6: IPv4: " + ipv4_failed + "; IPv6: " + ipv6_failed);
         }
       }
 
@@ -1447,11 +1471,11 @@ namespace net_utils
       }
       catch(const std::exception& ex)
       {
-        _erro("Exception at server worker thread, what=" << ex.what());
+        MCERROR("global", "Exception at server worker thread, what=" << ex.what());
       }
       catch(...)
       {
-        _erro("Exception at server worker thread, unknown execption");
+        MCERROR("global", "Exception at server worker thread, unknown exception");
       }
     }
     //_info("Worker thread finished");
@@ -1550,7 +1574,7 @@ namespace net_utils
   {
     TRY_ENTRY();
     CRITICAL_REGION_LOCAL(m_threads_lock);
-    BOOST_FOREACH(boost::shared_ptr<boost::thread>& thp,  m_threads)
+    for (const boost::shared_ptr<boost::thread>& thp :  m_threads)
     {
       if(thp->get_id() == boost::this_thread::get_id())
         return true;
@@ -1579,26 +1603,55 @@ namespace net_utils
   }
   //---------------------------------------------------------------------------------
   template<class t_protocol_handler>
-  void boosted_tcp_server<t_protocol_handler>::send_stop_signal(std::function<void()> close_all_connections)
+  bool boosted_tcp_server<t_protocol_handler>::mark_stop_signal_sent()
   {
-    m_stop_signal_sent = true;
+    if (m_stop_signal_sent.exchange(true))
+    {
+      MDEBUG("Stop signal already sent");
+      return false;
+    }
     typename connection<t_protocol_handler>::shared_state *state = static_cast<typename connection<t_protocol_handler>::shared_state*>(m_state.get());
     state->stop_signal_sent = true;
-    TRY_ENTRY();
-    connections_mutex.lock();
-    for (auto &c: connections_)
+    return true;
+  }
+  //---------------------------------------------------------------------------------
+  template<class t_protocol_handler>
+  void boosted_tcp_server<t_protocol_handler>::close_server_connections()
+  {
+    decltype(connections_) connections;
     {
-      c->cancel();
+      boost::unique_lock<boost::mutex> lock(connections_mutex);
+      connections.swap(connections_);
     }
-    connections_.clear();
-    connections_mutex.unlock();
 
-    // Since we shut down connections in the strand, we want to make sure to complete the shutdown sequence before
-    // stopping the io_context. We let the caller handle closing because the caller is the one keeping track of all
-    // connections (connections_ is only a subset of all connections).
-    close_all_connections();
+    for (auto &c: connections)
+    {
+      c->cancel(true/*wait_for_shutdown*/);
+    }
+  }
+  //---------------------------------------------------------------------------------
+  template<class t_protocol_handler>
+  void boosted_tcp_server<t_protocol_handler>::stop_io_context()
+  {
+    {
+      boost::unique_lock<boost::mutex> lock(connections_mutex);
+      if (!connections_.empty())
+      {
+        MERROR("Stopping io_context with " << connections_.size() << " server-owned connections still open");
+      }
+    }
+    MDEBUG("Stopping io_context");
     io_context_.stop();
-    MDEBUG("Done with send_stop_signal");
+  }
+  //---------------------------------------------------------------------------------
+  template<class t_protocol_handler>
+  void boosted_tcp_server<t_protocol_handler>::send_stop_signal()
+  {
+    TRY_ENTRY();
+    if (!mark_stop_signal_sent())
+      return;
+    close_server_connections();
+    stop_io_context();
     CATCH_ENTRY_L0("boosted_tcp_server<t_protocol_handler>::send_stop_signal()", void());
   }
   //---------------------------------------------------------------------------------
@@ -1645,7 +1698,7 @@ namespace net_utils
         MDEBUG("New server for RPC connections, SSL " << ssl_message);
         (*current_new_connection)->setRpcStation(); // hopefully this is not needed actually
       }
-      connection_ptr conn(std::move((*current_new_connection)));
+      connection_ptr conn(*current_new_connection);
       (*current_new_connection).reset(new connection<t_protocol_handler>(io_context_, m_state, m_connection_type, conn->get_ssl_support()));
       current_acceptor->async_accept((*current_new_connection)->socket(),
           boost::bind(accept_function_pointer, this,
@@ -1691,14 +1744,13 @@ namespace net_utils
   }
   //---------------------------------------------------------------------------------
   template<class t_protocol_handler>
-  bool boosted_tcp_server<t_protocol_handler>::add_connection(t_connection_context& out, boost::asio::ip::tcp::socket&& sock, network_address real_remote, epee::net_utils::ssl_support_t ssl_support)
+  bool boosted_tcp_server<t_protocol_handler>::add_connection(t_connection_context& out, boost::asio::ip::tcp::socket&& sock, network_address real_remote, epee::net_utils::ssl_support_t ssl_support, std::string initial_data, bool is_income)
   {
     if(std::addressof(get_io_context()) == std::addressof(sock.get_executor().context()))
     {
       connection_ptr conn(new connection<t_protocol_handler>(io_context_, std::move(sock), m_state, m_connection_type, ssl_support));
-      if(conn->start(false, 1 < m_threads_count, std::move(real_remote)))
+      if(conn->start(is_income, 1 < m_threads_count, std::move(real_remote), std::move(initial_data), std::addressof(out)))
       {
-        conn->get_context(out);
         conn->save_dbg_log();
         return true;
       }
@@ -1749,7 +1801,9 @@ namespace net_utils
     boost::unique_lock<boost::mutex> lock(local_shared_context->connect_mut);
     auto connect_callback = [](boost::system::error_code ec_, boost::shared_ptr<local_async_context> shared_context)
     {
-      shared_context->connect_mut.lock(); shared_context->ec = ec_; shared_context->cond.notify_one(); shared_context->connect_mut.unlock();
+      boost::lock_guard<boost::mutex> lock(shared_context->connect_mut);
+      shared_context->ec = ec_;
+      shared_context->cond.notify_one();
     };
 
     sock_.async_connect(remote_endpoint, std::bind<void>(connect_callback, std::placeholders::_1, local_shared_context));
@@ -1814,11 +1868,12 @@ namespace net_utils
     TRY_ENTRY();
 
     connection_ptr new_connection_l(new connection<t_protocol_handler>(io_context_, m_state, m_connection_type, ssl_support) );
-    connections_mutex.lock();
-    connections_.insert(new_connection_l);
-    MDEBUG("connections_ size now " << connections_.size());
-    connections_mutex.unlock();
-    epee::misc_utils::auto_scope_leave_caller scope_exit_handler = epee::misc_utils::create_scope_leave_handler([&](){ CRITICAL_REGION_LOCAL(connections_mutex); connections_.erase(new_connection_l); });
+    {
+      CRITICAL_REGION_LOCAL(connections_mutex);
+      connections_.insert(new_connection_l);
+      MDEBUG("connections_ size now " << connections_.size());
+    }
+    const scope_guard scope_exit_handler([&](){ CRITICAL_REGION_LOCAL(connections_mutex); connections_.erase(new_connection_l); });
     boost::asio::ip::tcp::socket&  sock_ = new_connection_l->socket();
 
     bool try_ipv6 = false;
@@ -1915,9 +1970,10 @@ namespace net_utils
     }
 
     // start adds the connection to the config object's list, so we don't need to have it locally anymore
-    connections_mutex.lock();
-    connections_.erase(new_connection_l);
-    connections_mutex.unlock();
+    {
+      CRITICAL_REGION_LOCAL(connections_mutex);
+      connections_.erase(new_connection_l);
+    }
     bool r = new_connection_l->start(false, 1 < m_threads_count);
     if (r)
     {
@@ -1937,15 +1993,16 @@ namespace net_utils
   }
   //---------------------------------------------------------------------------------
   template<class t_protocol_handler> template<class t_callback>
-  bool boosted_tcp_server<t_protocol_handler>::connect_async(const std::string& adr, const std::string& port, const std::chrono::milliseconds conn_timeout, const t_callback &cb, const std::string& bind_ip, epee::net_utils::ssl_support_t ssl_support, t_connection_context&& initial)
+  bool boosted_tcp_server<t_protocol_handler>::connect_async(const std::string& adr, const std::string& port, const std::chrono::milliseconds conn_timeout, t_callback &&cb, const std::string& bind_ip, epee::net_utils::ssl_support_t ssl_support, t_connection_context&& initial)
   {
     TRY_ENTRY();    
     connection_ptr new_connection_l(new connection<t_protocol_handler>(io_context_, m_state, m_connection_type, ssl_support, std::move(initial)) );
-    connections_mutex.lock();
-    connections_.insert(new_connection_l);
-    MDEBUG("connections_ size now " << connections_.size());
-    connections_mutex.unlock();
-    epee::misc_utils::auto_scope_leave_caller scope_exit_handler = epee::misc_utils::create_scope_leave_handler([&](){ CRITICAL_REGION_LOCAL(connections_mutex); connections_.erase(new_connection_l); });
+    {
+      CRITICAL_REGION_LOCAL(connections_mutex);
+      connections_.insert(new_connection_l);
+      MDEBUG("connections_ size now " << connections_.size());
+    }
+    const scope_guard scope_exit_handler([&](){ CRITICAL_REGION_LOCAL(connections_mutex); connections_.erase(new_connection_l); });
     boost::asio::ip::tcp::socket&  sock_ = new_connection_l->socket();
     
     bool try_ipv6 = false;
@@ -2030,7 +2087,7 @@ namespace net_utils
           }
       });
     //start async connect
-    sock_.async_connect(remote_endpoint, [=](const boost::system::error_code& ec_)
+    sock_.async_connect(remote_endpoint, [=, cb = std::forward<t_callback>(cb)](const boost::system::error_code& ec_) mutable
       {
         t_connection_context conn_context = AUTO_VAL_INIT(conn_context);
         boost::system::error_code ignored_ec;
@@ -2046,9 +2103,10 @@ namespace net_utils
               " from " << lep.address().to_string() << ':' << lep.port());
 
             // start adds the connection to the config object's list, so we don't need to have it locally anymore
-            connections_mutex.lock();
-            connections_.erase(new_connection_l);
-            connections_mutex.unlock();
+            {
+              CRITICAL_REGION_LOCAL(connections_mutex);
+              connections_.erase(new_connection_l);
+            }
             bool r = new_connection_l->start(false, 1 < m_threads_count);
             if (r)
             {

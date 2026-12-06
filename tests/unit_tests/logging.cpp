@@ -36,6 +36,7 @@
 #include "gtest/gtest.h"
 #include "file_io_utils.h"
 #include "misc_log_ex.h"
+#include "common/scoped_message_writer.h"
 
 static std::string log_filename;
 
@@ -124,6 +125,25 @@ TEST(logging, default)
   cleanup();
 }
 
+TEST(logging, unlogged_message_writer)
+{
+  init();
+  mlog_set_categories("msgwriter:INFO");
+
+  testing::internal::CaptureStdout();
+  tools::success_msg_writer(false) << "ordinary message marker";
+  tools::unlogged_success_msg_writer(false) << "unlogged message marker";
+  const std::string output = testing::internal::GetCapturedStdout();
+
+  std::string str;
+  ASSERT_TRUE(load_log_to_string(log_filename, str));
+  EXPECT_NE(std::string::npos, output.find("ordinary message marker"));
+  EXPECT_NE(std::string::npos, output.find("unlogged message marker"));
+  EXPECT_NE(std::string::npos, str.find("ordinary message marker"));
+  EXPECT_EQ(std::string::npos, str.find("unlogged message marker"));
+  cleanup();
+}
+
 TEST(logging, all)
 {
   init();
@@ -136,6 +156,10 @@ TEST(logging, all)
   ASSERT_TRUE(str.find("error") != std::string::npos);
   ASSERT_TRUE(str.find("debug") != std::string::npos);
   ASSERT_TRUE(str.find("trace") != std::string::npos);
+
+  MINFO("after active log read");
+  ASSERT_TRUE(load_log_to_string(log_filename, str));
+  ASSERT_TRUE(str.find("after active log read") != std::string::npos);
   cleanup();
 }
 
@@ -198,6 +222,38 @@ TEST(logging, multiline)
   ASSERT_TRUE(str.find("second\nthird") == std::string::npos);
   cleanup();
 }
+
+#ifndef _WIN32
+TEST(logging, reopen_after_external_rotation)
+{
+  init();
+  mlog_set_categories("global:INFO");
+  MGINFO("before rotation");
+
+  const std::string rotated = log_filename + ".1";
+  boost::filesystem::rename(log_filename, rotated);
+  ASSERT_TRUE(boost::filesystem::create_directory(log_filename));
+  ASSERT_FALSE(mlog_reopen());
+  MGINFO("after failed reopen");
+
+  ASSERT_TRUE(boost::filesystem::remove(log_filename));
+  ASSERT_TRUE(mlog_reopen());
+  MGINFO("after successful reopen");
+
+  std::string old_log, new_log;
+  ASSERT_TRUE(load_log_to_string(rotated, old_log));
+  ASSERT_TRUE(load_log_to_string(log_filename, new_log));
+  EXPECT_NE(std::string::npos, old_log.find("before rotation"));
+  EXPECT_NE(std::string::npos, old_log.find("after failed reopen"));
+  EXPECT_EQ(std::string::npos, old_log.find("after successful reopen"));
+  EXPECT_EQ(std::string::npos, new_log.find("before rotation"));
+  EXPECT_EQ(std::string::npos, new_log.find("after failed reopen"));
+  EXPECT_NE(std::string::npos, new_log.find("after successful reopen"));
+
+  boost::filesystem::remove(rotated);
+  cleanup();
+}
+#endif
 
 class LoggingTermSupportsColorSuite : public testing::TestWithParam<std::tuple<std::string, bool>> {};
 

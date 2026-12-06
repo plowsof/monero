@@ -45,6 +45,12 @@
 
 namespace Monero {
 
+WalletManager::~WalletManager()
+{}
+
+WalletManagerImpl::~WalletManagerImpl()
+{}
+
 WalletManagerImpl::WalletManagerImpl()
 {
     tools::set_strict_default_file_permissions(true);
@@ -152,6 +158,15 @@ Wallet *WalletManagerImpl::createWalletFromDevice(const std::string &path,
     return wallet;
 }
 
+Wallet *WalletManagerImpl::createWalletFromPolyseed(const std::string &path, const std::string &password, NetworkType nettype,
+                                                    const std::string &mnemonic, const std::string &passphrase,
+                                                    bool newWallet, uint64_t restoreHeight, uint64_t kdf_rounds)
+{
+    WalletImpl * wallet = new WalletImpl(nettype, kdf_rounds);
+    wallet->createFromPolyseed(path, password, mnemonic, passphrase, newWallet, restoreHeight);
+    return wallet;
+}
+
 bool WalletManagerImpl::closeWallet(Wallet *wallet, bool store)
 {
     WalletImpl * wallet_ = dynamic_cast<WalletImpl*>(wallet);
@@ -229,7 +244,7 @@ std::string WalletManagerImpl::errorString() const
 
 void WalletManagerImpl::setDaemonAddress(const std::string &address)
 {
-    m_http_client.set_server(address, boost::none);
+    m_http_client.set_server(address, std::nullopt);
 }
 
 bool WalletManagerImpl::connected(uint32_t *version)
@@ -337,7 +352,11 @@ bool WalletManagerImpl::stopMining()
 
 std::string WalletManagerImpl::resolveOpenAlias(const std::string &address, bool &dnssec_valid) const
 {
-    std::vector<std::string> addresses = tools::dns_utils::addresses_from_url(address, dnssec_valid);
+    tools::dns_utils::dnssec_status dnssec;
+    std::vector<std::string> addresses = tools::dns_utils::addresses_from_url(address, dnssec);
+    // Preserve the public API's boolean contract: only report valid when DNSSEC
+    // was both available and successfully validated.
+    dnssec_valid = dnssec == tools::dns_utils::dnssec_status::valid;
     if (addresses.empty())
         return "";
     return addresses.front();

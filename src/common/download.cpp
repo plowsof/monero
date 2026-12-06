@@ -127,7 +127,8 @@ namespace tools
             bool got_range = false;
             for (const auto &kv: headers.m_header_info.m_etc_fields)
             {
-              if (kv.first == "Content-Range" && tools::content_range_starts_at(kv.second, offset))
+              if (!epee::string_tools::compare_no_case(kv.first, "Content-Range") &&
+                  tools::content_range_starts_at(kv.second, offset))
               {
                 got_range = true;
                 break;
@@ -187,7 +188,7 @@ namespace tools
       epee::net_utils::ssl_support_t ssl = u_c.schema == "https" ? epee::net_utils::ssl_support_t::e_ssl_support_enabled : epee::net_utils::ssl_support_t::e_ssl_support_disabled;
       uint16_t port = u_c.port ? u_c.port : ssl == epee::net_utils::ssl_support_t::e_ssl_support_enabled ? 443 : 80;
       MDEBUG("Connecting to " << u_c.host << ":" << port);
-      client.set_server(u_c.host, std::to_string(port), boost::none, ssl);
+      client.set_server(u_c.host, std::to_string(port), std::nullopt, ssl);
       if (!client.connect(std::chrono::seconds(30)))
       {
         boost::lock_guard<boost::mutex> lock(control->mutex);
@@ -272,20 +273,6 @@ namespace tools
     download_async_handle control = std::make_shared<download_thread_control>(path, url, result, progress);
     control->thread = boost::thread([control](){ download_thread(control); });
     return control;
-  }
-
-  bool download_finished(const download_async_handle &control)
-  {
-    CHECK_AND_ASSERT_MES(control != 0, false, "NULL async download handle");
-    boost::lock_guard<boost::mutex> lock(control->mutex);
-    return control->stopped;
-  }
-
-  bool download_error(const download_async_handle &control)
-  {
-    CHECK_AND_ASSERT_MES(control != 0, false, "NULL async download handle");
-    boost::lock_guard<boost::mutex> lock(control->mutex);
-    return !control->success;
   }
 
   bool download_wait(const download_async_handle &control)

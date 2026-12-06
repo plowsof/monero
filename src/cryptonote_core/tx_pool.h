@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2024, The Monero Project
+// Copyright (c) 2014-2026, The Monero Project
 //
 // All rights reserved.
 //
@@ -41,6 +41,7 @@
 #include <boost/bimap.hpp>
 #include <boost/bimap/set_of.hpp>
 #include <boost/bimap/multiset_of.hpp>
+#include <boost/bimap/unordered_multiset_of.hpp>
 
 #include "span.h"
 #include "string_tools.h"
@@ -61,9 +62,6 @@ namespace cryptonote
   /*                                                                      */
   /************************************************************************/
 
-  //! pair of <transaction fee, transaction hash> for organization
-  typedef std::pair<std::pair<double, std::time_t>, crypto::hash> tx_by_fee_and_receive_time_entry;
-
   class txFeeCompare
   {
   public:
@@ -78,18 +76,9 @@ namespace cryptonote
     }
   }; 
 
-  class hashCompare
-  {
-  public:
-    bool operator()(const crypto::hash& a, const crypto::hash& b) const
-    {
-      return memcmp(a.data, b.data, sizeof(crypto::hash)) < 0;
-    }
-  };
-
   //! container for sorting transactions by fee per unit size
   typedef boost::bimap<boost::bimaps::multiset_of<std::pair<double, std::time_t>, txFeeCompare>,
-                       boost::bimaps::set_of<crypto::hash, hashCompare>> sorted_tx_container;
+                       boost::bimaps::set_of<crypto::hash>> sorted_tx_container;
   
 
   /**
@@ -134,7 +123,7 @@ namespace cryptonote
      *
      * @param tx the transaction to be added
      * @param tvc return-by-reference status about the transaction verification
-     * @tx_relay how the transaction was received
+     * @param tx_relay how the transaction was received
      * @param relayed was this transaction from the network or a local client?
      * @param version the version used to create the transaction
      * @param nic_verified_hf_version hard fork which "tx" is known to pass non-input consensus test
@@ -154,32 +143,14 @@ namespace cryptonote
       const crypto::hash &valid_input_verification_id = crypto::null_hash);
 
     /**
-     * @brief takes a transaction with the given hash from the pool
+     * @brief drops a transaction with the given hash from the pool
      *
      * @param id the hash of the transaction
-     * @param tx return-by-reference the transaction taken
-     * @param txblob return-by-reference the transaction as a blob
-     * @param tx_weight return-by-reference the transaction's weight
-     * @param fee the transaction fee
-     * @param[out] valid_input_verification_id return-by-reference was a previously valid verID if non-null
-     * @param[out] relayed return-by-reference was transaction relayed to us by the network?
-     * @param[out] do_not_relay return-by-reference is transaction not to be relayed to the network?
-     * @param[out] double_spend_seen return-by-reference was a double spend seen for that transaction?
-     * @param[out] pruned return-by-reference is the tx pruned
-     * @param[out] suppress_missing_msgs suppress warning msgs when txid is missing (optional, defaults to `false`)
+     * @param suppress_missing_msgs suppress warning msgs when txid is missing (optional, defaults to `false`)
      *
-     * @return true unless the transaction cannot be found in the pool
+     * @return true if transaction was present and dropped from the pool
      */
-    bool take_tx(const crypto::hash &id,
-      transaction &tx,
-      cryptonote::blobdata &txblob,
-      size_t& tx_weight,
-      uint64_t& fee,
-      crypto::hash &valid_input_verification_id,
-      bool &relayed,
-      bool &do_not_relay,
-      bool &double_spend_seen,
-      bool &pruned,
+    bool drop_tx(const crypto::hash &id,
       bool suppress_missing_msgs = false);
 
     /**
@@ -259,17 +230,38 @@ namespace cryptonote
     /**
      * @brief Chooses transactions for a block to include
      *
-     * @param bl return-by-reference the block to fill in with transactions
-     * @param median_weight the current median block weight
+     * @param median_weight the current median block weight used for penalty calculations
      * @param already_generated_coins the current total number of coins "minted"
-     * @param total_weight return-by-reference the total weight of the new block
-     * @param fee return-by-reference the total of fees from the included transactions
-     * @param expected_reward return-by-reference the total reward awarded to the miner finding this block, including transaction fees
-     * @param version hard fork version to use for consensus rules
+     * @param hf_version the current hard fork version
+     * @param overpick if >0, the ratio over the optimal weight for which to limit total weight of `selected_backlog`
+     * @param include_sensitive return stempool (only if m_mine_stem_txes), anonymity-pool, and unrelayed txes
+     * @param[out] selected_backlog potential (TXID, weight, fee) tuples, in descending preference order
      *
-     * @return true
+     * Not all transactions in the pool will be returned for performance, consensus, and/or
+     * profitability reasons. If there are too many transactions in the pool, only the
+     * highest-paying / oldest transactions will be returned - but enough for the miner to create a
+     * full block. Transactions which do not pass validation rules for the next block are also
+     * filtered out. However, @warning, `selected_backlog` may also contain *too many entries*, even
+     * when `overpick_ratio` == 0, such that block weight limit is surpassed after including the
+     * coinbase transaction. In this case, it is a good idea to pop candidates from the back of the
+     * list until the weight is within the limit.
+     *
+     * The target limit is calculated as (1 + `overpick`) * optimal weight. So for example, an
+     * `overpick` value of 0.1 will try to fill `selected_backlog` so that it's total weight is 110%
+     * of the total weight if `overpick` were 0. When `overpick` > 0, entries in `selected_backlog`
+     * may not be net profitable to include in the block, even if they fit within the block.
+     *
+     * This function *may* do some upkeep on the mempool, including updating transaction
+     * verification metadata, and removing stale unverifiable transactions.
+     *
+     * @return true on success
      */
-    bool fill_block_template(block &bl, size_t median_weight, uint64_t already_generated_coins, size_t &total_weight, uint64_t &fee, uint64_t &expected_reward, uint8_t version);
+    bool get_block_template_backlog(size_t median_weight,
+      uint64_t already_generated_coins,
+      uint8_t hf_version,
+      float overpick,
+      bool include_sensitive,
+      std::vector<tx_block_template_backlog_entry> &selected_backlog);
 
     /**
      * @brief get a list of all transactions in the pool
@@ -299,19 +291,6 @@ namespace cryptonote
     void get_transaction_backlog(std::vector<tx_backlog_entry>& backlog, bool include_sensitive = false) const;
 
     /**
-     * @brief get (hash, weight, fee) for transactions in the pool - the minimum required information to create a block template
-     *
-     * Not all transactions in the pool will be returned for performance reasons
-     * If there are too many transactions in the pool, only the highest-paying transactions
-     * will be returned - but enough for the miner to create a full block
-     *
-     * @param backlog return-by-reference that data
-     * @param include_sensitive return stempool, anonymity-pool, and unrelayed txes
-     *
-     */
-    void get_block_template_backlog(std::vector<tx_block_template_backlog_entry>& backlog, bool include_sensitive = false) const;
-
-    /**
      * @brief get a summary statistics of all transaction hashes in the pool
      *
      * @param stats return-by-reference the pool statistics
@@ -327,12 +306,9 @@ namespace cryptonote
      *
      * @param tx_infos return-by-reference the transactions' information
      * @param key_image_infos return-by-reference the spent key images' information
-     * @param include_sensitive_data return stempool, anonymity-pool, and unrelayed
-     *    txes and fields that are sensitive to the node privacy
-     *
      * @return true
      */
-    bool get_transactions_and_spent_keys_info(std::vector<tx_info>& tx_infos, std::vector<spent_key_image_info>& key_image_infos, bool include_sensitive_data = false) const;
+    bool get_transactions_and_spent_keys_info(std::vector<tx_info>& tx_infos, std::vector<spent_key_image_info>& key_image_infos) const;
 
     /**
      * @brief get information about all transactions and key images in the pool
@@ -341,7 +317,6 @@ namespace cryptonote
      *
      * @param tx_infos [out] the transactions' information
      * @param key_image_infos [out] the spent key images' information
-     *
      * @return true
      */
     bool get_pool_for_rpc(std::vector<cryptonote::rpc::tx_in_pool>& tx_infos, cryptonote::rpc::key_images_with_tx_hashes& key_image_infos) const;
@@ -411,39 +386,12 @@ namespace cryptonote
      */
     std::string print_pool(bool short_format) const;
 
-    /**
-     * @brief remove transactions from the pool which are no longer valid
-     *
-     * With new versions of the currency, what conditions render a transaction
-     * invalid may change.  This function clears those which were received
-     * before a version change and no longer conform to requirements.
-     *
-     * @param version the version the transactions must conform to
-     *
-     * @return the number of transactions removed
-     */
-    size_t validate(uint8_t version);
-
      /**
       * @brief return the cookie
       *
       * @return the cookie
       */
     uint64_t cookie() const { return m_cookie; }
-
-    /**
-     * @brief get the cumulative txpool weight in bytes
-     *
-     * @return the cumulative txpool weight in bytes
-     */
-    size_t get_txpool_weight() const;
-
-    /**
-     * @brief set the max cumulative txpool weight in bytes
-     *
-     * @param bytes the max cumulative txpool weight in bytes
-     */
-    void set_txpool_max_weight(size_t bytes);
 
     /**
      * @brief reduce the cumulative txpool weight by the weight provided
@@ -457,9 +405,7 @@ namespace cryptonote
      */
     struct tx_details
     {
-      transaction tx;  //!< the transaction
       cryptonote::blobdata tx_blob; //!< the transaction's binary blob
-      size_t blob_size;  //!< the transaction's size
       size_t weight;  //!< the transaction's weight
       uint64_t fee;  //!< the transaction's fee amount
       crypto::hash max_used_block_id;  //!< the hash of the highest block referenced by an input
@@ -492,17 +438,25 @@ namespace cryptonote
       bool do_not_relay; //!< to avoid relay this transaction to the network
 
       bool double_spend_seen; //!< true iff another tx was seen double spending this one
+
+      bool pruned; //!< true iff transaction is pruned
+
+      crypto::hash prunable_hash; //!< cached prunable hash, valid iff `prunable_hash_valid`
+      bool prunable_hash_valid; //!< whether `prunable_hash` was cached at pool-insertion time
+
+      uint8_t nic_verified_hf_version; //!< the HF major version for which this tx passes ver_non_input_consensus()
+      crypto::hash valid_input_verification_id; //!< verID for this tx when some mixring passed ver_input_proofs_rings()
     };
 
     /**
      * @brief get information about a single transaction
      */
-    bool get_transaction_info(const crypto::hash &txid, tx_details &td, bool include_sensitive_data, bool include_blob = false) const;
+    bool get_transaction_info(const crypto::hash &txid, tx_details &td, bool include_sensitive_data) const;
 
     /**
      * @brief get information about multiple transactions
      */
-    bool get_transactions_info(const epee::span<const crypto::hash> txids, std::vector<std::pair<crypto::hash, tx_details>>& txs, bool include_sensitive_data = false, size_t cumul_txblob_size_limit = 0, size_t max_tx_count = 0) const;
+    bool get_transactions_info(const epee::span<const crypto::hash> txids, std::vector<std::pair<crypto::hash, tx_details>>& txs, bool include_sensitive_data = false, size_t max_tx_count = 0) const;
 
     /**
      * @brief get transactions not in the passed set
@@ -514,7 +468,7 @@ namespace cryptonote
      *
      * @return true on success, false on error
      */
-    bool get_pool_info(time_t start_time, bool include_sensitive, size_t max_tx_count, std::vector<std::pair<crypto::hash, tx_details>>& added_txs, std::vector<crypto::hash>& remaining_added_txids, std::vector<crypto::hash>& removed_txs, bool& incremental, size_t cumul_limit_size = 0) const;
+    bool get_pool_info(time_t start_time, bool include_sensitive, size_t max_tx_count, std::vector<std::pair<crypto::hash, tx_details>>& added_txs, std::vector<crypto::hash>& remaining_added_txids, std::vector<crypto::hash>& removed_txs, bool& incremental) const;
 
   private:
 
@@ -531,6 +485,20 @@ namespace cryptonote
      * @return true on success, false on error
      */
     bool insert_key_images(const transaction_prefix &tx, const crypto::hash &txid, relay_method tx_relay);
+
+    /**
+     * @brief Run ver_non_input_consensus() on txs which are unverified for current HF version
+     *
+     * Transactions which are not verified for this HF version should not be
+     * relayed or included in miner tempates, but they may be verified for
+     * another version. However, until we have gotten a verification failure,
+     * a tx may be verified for this HF version. This method goes through
+     * unverified txs and updates their metadata to cache their success or
+     * failure.
+     *
+     * @param max_runtime maximum duration that we should spend verifying
+     */
+    void update_nic_tx_verification(const std::chrono::milliseconds &max_verify_time);
 
     /**
      * @brief remove old transactions from the pool
@@ -583,37 +551,17 @@ namespace cryptonote
     bool remove_transaction_keyimages(const transaction_prefix& tx, const crypto::hash &txid);
 
     /**
-     * @brief check if any of a transaction's spent key images are present in a given set
-     *
-     * @param kic the set of key images to check against
-     * @param tx the transaction to check
-     *
-     * @return true if any key images present in the set, otherwise false
-     */
-    static bool have_key_images(const std::unordered_set<crypto::key_image>& kic, const transaction_prefix& tx);
-
-    /**
-     * @brief append the key images from a transaction to the given set
-     *
-     * @param kic the set of key images to append to
-     * @param tx the transaction
-     *
-     * @return false if any append fails, otherwise true
-     */
-    static bool append_key_images(std::unordered_set<crypto::key_image>& kic, const transaction_prefix& tx);
-
-    /**
      * @brief check if a transaction is a valid candidate for inclusion in a block
      *
      * @param txd the transaction to check (and info about it)
      * @param txid the txid of the transaction to check
-     * @param txblob the transaction blob to check
-     * @param tx the parsed transaction, if successful
+     * @param hf_version HF version to verify transaction against
      *
      * @return true if the transaction is good to go, otherwise false
      */
-    bool is_transaction_ready_to_go(txpool_tx_meta_t& txd, const crypto::hash &txid, const cryptonote::blobdata_ref &txblob, transaction&tx) const;
-    bool is_transaction_ready_to_go(txpool_tx_meta_t& txd, const crypto::hash &txid, const cryptonote::blobdata &txblob, transaction&tx) const;
+    bool is_transaction_ready_to_go(txpool_tx_meta_t& txd,
+      const crypto::hash &txid,
+      const uint8_t hf_version) const;
 
     /**
      * @brief mark all transactions double spending the one passed
@@ -633,14 +581,17 @@ namespace cryptonote
 
     //TODO: confirm the below comments and investigate whether or not this
     //      is the desired behavior
-    //! map key images to transactions which spent them
+    //! map key images to transactions which spent them, and vice versa
     /*! this seems odd, but it seems that multiple transactions can exist
      *  in the pool which both have the same spent key.  This would happen
      *  in the event of a reorg where someone creates a new/different
      *  transaction on the assumption that the original will not be in a
      *  block again.
      */
-    typedef std::unordered_map<crypto::key_image, std::unordered_set<crypto::hash>> key_images_container;
+    typedef boost::bimap<
+        boost::bimaps::unordered_multiset_of<crypto::key_image>,
+        boost::bimaps::unordered_multiset_of<crypto::hash>
+      > key_images_container;
 
 #if defined(DEBUG_CREATE_BLOCK_TEMPLATE)
 public:
@@ -686,7 +637,7 @@ private:
     std::multimap<time_t, removed_tx_info> m_removed_txs_by_time;
 
     // Info how far back in time the list of removed tx ids currently reaches
-    // (it gets shorted periodically to prevent overflow)
+    // (it gets shortened periodically to prevent overflow)
     time_t m_removed_txs_start_time;
 
     /**
@@ -702,6 +653,7 @@ private:
     bool check_tx_inputs(const std::function<cryptonote::transaction&(void)> &get_tx,
       const crypto::hash &txid,
       crypto::hash &valid_input_verification_id_inout,
+      crypto::hash &invalid_input_verification_id_inout,
       uint64_t &max_used_block_height,
       crypto::hash &max_used_block_id,
       tx_verification_context &tvc,
@@ -720,6 +672,14 @@ private:
     bool m_mine_stem_txes;
 
     mutable std::unordered_map<crypto::hash, std::tuple<bool, tx_verification_context, uint64_t, crypto::hash>> m_input_cache;
+
+    /*
+      If a tx enters the pool but has an invalid input verification ID (e.g. a reorged transaction that may eventually
+      become correct), we save its invalid input verID so we don't re-attempt expensive verification we know will fail.
+      An invalid ID may only be saved for a tx that exists in the pool. This cache can eventually be removed if we
+      modify how the alt block handling protocol inserts invalid input txs into the pool.
+    */
+    mutable std::unordered_map<crypto::hash/*tx_hash*/, crypto::hash> m_invalid_input_verification_ids;
 
     std::unordered_map<crypto::hash, transaction> m_parsed_tx_cache;
 

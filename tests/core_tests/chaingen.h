@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2024, The Monero Project
+// Copyright (c) 2014-2026, The Monero Project
 // 
 // All rights reserved.
 // 
@@ -43,19 +43,17 @@
 #include <boost/serialization/unordered_map.hpp>
 #include <boost/functional/hash.hpp>
 
-#include "include_base_utils.h"
 #include "chaingen_serialization.h"
 #include "common/command_line.h"
 #include "common/threadpool.h"
+#include "misc_log_ex.h"
 
 #include "cryptonote_basic/account_boost_serialization.h"
 #include "cryptonote_basic/cryptonote_basic.h"
-#include "cryptonote_basic/cryptonote_basic_impl.h"
 #include "cryptonote_basic/cryptonote_format_utils.h"
 #include "cryptonote_core/cryptonote_core.h"
 #include "cryptonote_protocol/enums.h"
 #include "cryptonote_basic/cryptonote_boost_serialization.h"
-#include "misc_language.h"
 
 #undef MONERO_DEFAULT_LOG_CATEGORY
 #define MONERO_DEFAULT_LOG_CATEGORY "tests.core"
@@ -92,7 +90,7 @@ struct serialized_object
   cryptonote::blobdata data;
   BEGIN_SERIALIZE_OBJECT()
     FIELD(data)
-    END_SERIALIZE()
+  END_SERIALIZE()
 
 private:
   friend class boost::serialization::access;
@@ -449,20 +447,27 @@ bool construct_miner_tx_manually(size_t height, uint64_t already_generated_coins
 bool construct_tx_to_key(const std::vector<test_event_entry>& events, cryptonote::transaction& tx,
                          const cryptonote::block& blk_head, const cryptonote::account_base& from, const var_addr_t& to, uint64_t amount,
                          uint64_t fee, size_t nmix, bool rct=false, rct::RangeProofType range_proof_type=rct::RangeProofBorromean, int bp_version = 0,
-                         bool check_unlock_time = true, const boost::optional<fnc_accept_output_t>& fnc_tx_in_accept = boost::none);
+                         bool check_unlock_time = true,
+                         const fnc_accept_output_t& fnc_tx_in_accept = {},
+                         bool use_view_tags = false);
 
 bool construct_tx_to_key(const std::vector<test_event_entry>& events, cryptonote::transaction& tx, const cryptonote::block& blk_head,
                          const cryptonote::account_base& from, const std::vector<cryptonote::tx_destination_entry>& destinations,
                          uint64_t fee, size_t nmix, bool rct=false, rct::RangeProofType range_proof_type=rct::RangeProofBorromean, int bp_version = 0,
-                         bool check_unlock_time = true, const boost::optional<fnc_accept_output_t>& fnc_tx_in_accept = boost::none);
+                         bool check_unlock_time = true,
+                         const fnc_accept_output_t& fnc_tx_in_accept = {},
+                         bool use_view_tags = false);
 
 bool construct_tx_to_key(cryptonote::transaction& tx, const cryptonote::account_base& from, const var_addr_t& to, uint64_t amount,
                          std::vector<cryptonote::tx_source_entry> &sources,
-                         uint64_t fee, bool rct=false, rct::RangeProofType range_proof_type=rct::RangeProofBorromean, int bp_version = 0);
+                         uint64_t fee, bool rct = false,
+                         rct::RangeProofType range_proof_type = rct::RangeProofBorromean,
+                         int bp_version = 0, bool use_view_tags = false);
 
 bool construct_tx_to_key(cryptonote::transaction& tx, const cryptonote::account_base& from, const std::vector<cryptonote::tx_destination_entry>& destinations,
                          std::vector<cryptonote::tx_source_entry> &sources,
-                         uint64_t fee, bool rct, rct::RangeProofType range_proof_type, int bp_version = 0);
+                         uint64_t fee, bool rct, rct::RangeProofType range_proof_type,
+                         int bp_version = 0, bool use_view_tags = false);
 
 cryptonote::transaction construct_tx_with_fee(std::vector<test_event_entry>& events, const cryptonote::block& blk_head,
                                             const cryptonote::account_base& acc_from, const var_addr_t& to,
@@ -473,7 +478,9 @@ bool construct_tx_rct(const cryptonote::account_keys& sender_account_keys,
     const std::vector<cryptonote::tx_destination_entry>& destinations,
     const boost::optional<cryptonote::account_public_address>& change_addr,
     std::vector<uint8_t> extra, cryptonote::transaction& tx,
-    bool rct=false, rct::RangeProofType range_proof_type=rct::RangeProofBorromean, int bp_version = 0);
+    bool rct = false,
+    rct::RangeProofType range_proof_type = rct::RangeProofBorromean,
+    int bp_version = 0, bool use_view_tags = false);
 
 
 uint64_t num_blocks(const std::vector<test_event_entry>& events);
@@ -487,7 +494,7 @@ bool find_block_chain(const std::vector<test_event_entry>& events, std::vector<c
 
 bool fill_tx_sources(std::vector<cryptonote::tx_source_entry>& sources, const std::vector<test_event_entry>& events,
                      const cryptonote::block& blk_head, const cryptonote::account_base& from, uint64_t amount, size_t nmix,
-                     bool check_unlock_time = true, const boost::optional<fnc_accept_output_t>& fnc_accept = boost::none);
+                     bool check_unlock_time = true, const fnc_accept_output_t& fnc_accept = {});
 
 void fill_tx_destinations(const var_addr_t& from, const cryptonote::account_public_address& to,
                           uint64_t amount, uint64_t fee,
@@ -514,7 +521,7 @@ void fill_tx_sources_and_destinations(const std::vector<test_event_entry>& event
                                       std::vector<cryptonote::tx_source_entry>& sources,
                                       std::vector<cryptonote::tx_destination_entry>& destinations,
                                       bool check_unlock_time = true,
-                                      const boost::optional<fnc_accept_output_t>& fnc_tx_in_accept = boost::none);
+                                      const fnc_accept_output_t& fnc_tx_in_accept = {});
 
 void fill_tx_sources_and_destinations(const std::vector<test_event_entry>& events, const cryptonote::block& blk_head,
                                       const cryptonote::account_base& from, const cryptonote::account_base& to,
@@ -522,7 +529,7 @@ void fill_tx_sources_and_destinations(const std::vector<test_event_entry>& event
                                       std::vector<cryptonote::tx_source_entry>& sources,
                                       std::vector<cryptonote::tx_destination_entry>& destinations,
                                       bool check_unlock_time = true,
-                                      const boost::optional<fnc_accept_output_t>& fnc_tx_in_accept = boost::none);
+                                      const fnc_accept_output_t& fnc_tx_in_accept = {});
 
 uint64_t get_balance(const cryptonote::account_base& addr, const std::vector<cryptonote::block>& blockchain, const map_hash2tx_t& mtx);
 
@@ -596,7 +603,7 @@ public:
   {
     log_event("cryptonote::transaction");
 
-    cryptonote::tx_verification_context tvc = AUTO_VAL_INIT(tvc);
+    cryptonote::tx_verification_context tvc{};
     size_t pool_size = m_c.get_pool_transactions_count();
     m_c.handle_incoming_tx(t_serializable_object_to_blob(tx), tvc, m_tx_relay, false);
     bool tx_added = pool_size + 1 == m_c.get_pool_transactions_count();
@@ -611,7 +618,7 @@ public:
 
     std::vector<cryptonote::blobdata> tx_blobs;
     std::vector<cryptonote::tx_verification_context> tvcs;
-     cryptonote::tx_verification_context tvc0 = AUTO_VAL_INIT(tvc0);
+     cryptonote::tx_verification_context tvc0{};
     for (const auto &tx: txs)
     {
       tx_blobs.emplace_back(t_serializable_object_to_blob(tx));
@@ -630,7 +637,7 @@ public:
   {
     log_event("cryptonote::block");
 
-    cryptonote::block_verification_context bvc = AUTO_VAL_INIT(bvc);
+    cryptonote::block_verification_context bvc{};
     cryptonote::blobdata bd = t_serializable_object_to_blob(b);
     std::vector<cryptonote::block> pblocks;
     cryptonote::block_complete_entry bce;
@@ -665,7 +672,7 @@ public:
   {
     log_event("serialized_block");
 
-    cryptonote::block_verification_context bvc = AUTO_VAL_INIT(bvc);
+    cryptonote::block_verification_context bvc{};
     std::vector<cryptonote::block> pblocks;
     cryptonote::block_complete_entry bce;
     bce.pruned = false;
@@ -695,7 +702,7 @@ public:
   {
     log_event("serialized_transaction");
 
-    cryptonote::tx_verification_context tvc = AUTO_VAL_INIT(tvc);
+    cryptonote::tx_verification_context tvc{};
     size_t pool_size = m_c.get_pool_transactions_count();
     m_c.handle_incoming_tx(sr_tx.data, tvc, m_tx_relay, false);
     bool tx_added = pool_size + 1 == m_c.get_pool_transactions_count();
@@ -791,7 +798,7 @@ inline bool do_replay_events_get_core(std::vector<test_event_entry>& events, cry
     test_options_ = &test_options_tmp;
   }
 
-  if (!c.init(vm, test_options_))
+  if (!c.init(vm, test_options_, nullptr, false))
   {
     MERROR("Failed to init core");
     return false;

@@ -31,8 +31,8 @@
 #pragma once
 
 #include "cryptonote_basic.h"
-#include "crypto/crypto.h"
 #include "crypto/hash.h"
+#include "common/dns_utils.h"
 
 
 namespace cryptonote {
@@ -40,25 +40,9 @@ namespace cryptonote {
   /*                                                                      */
   /************************************************************************/
 
-#pragma pack(push, 1)
-  struct public_address_outer_blob
-  {
-    uint8_t m_ver;
-    account_public_address m_address;
-    uint8_t check_sum;
-  };
-  struct public_integrated_address_outer_blob
-  {
-    uint8_t m_ver;
-    account_public_address m_address;
-    crypto::hash8 payment_id;
-    uint8_t check_sum;
-  };
-#pragma pack (pop)
-
   namespace
   {
-    inline std::string return_first_address(const std::string &url, const std::vector<std::string> &addresses, bool dnssec_valid)
+    inline std::string return_first_address(const std::string &url, const std::vector<std::string> &addresses, tools::dns_utils::dnssec_status dnssec)
     {
       if (addresses.empty())
         return {};
@@ -80,8 +64,6 @@ namespace cryptonote {
   size_t get_min_block_weight(uint8_t version);
   size_t get_max_tx_size();
   bool get_block_reward(size_t median_weight, size_t current_block_weight, uint64_t already_generated_coins, uint64_t &reward, uint8_t version);
-  uint8_t get_account_address_checksum(const public_address_outer_blob& bl);
-  uint8_t get_account_integrated_address_checksum(const public_integrated_address_outer_blob& bl);
 
   std::string get_account_address_as_str(
       network_type nettype
@@ -95,6 +77,8 @@ namespace cryptonote {
     , const crypto::hash8& payment_id
     );
 
+  bool check_address(const account_public_address& adr);
+
   bool get_account_address_from_str(
       address_parse_info& info
     , network_type nettype
@@ -105,10 +89,30 @@ namespace cryptonote {
       address_parse_info& info
     , network_type nettype
     , const std::string& str_or_url
-    , std::function<std::string(const std::string&, const std::vector<std::string>&, bool)> dns_confirm = return_first_address
+    , std::function<std::string(const std::string&, const std::vector<std::string>&, tools::dns_utils::dnssec_status)> dns_confirm = return_first_address
     );
 
-  bool is_coinbase(const transaction_prefix& tx);
+  bool get_account_address_from_str_or_url(
+      address_parse_info& info
+    , network_type nettype
+    , const std::string& str_or_url
+    , bool allow_dns
+    , std::function<std::string(const std::string&, const std::vector<std::string>&, tools::dns_utils::dnssec_status)> dns_confirm = return_first_address
+    );
+
+  /**
+   * @brief Get human-readable name from network type
+   * @param nettype Network type
+   * @return One of ["mainnet", "testnet", "stagenet", "fakechain", "unknown"]
+   */
+  const char* get_network_type_name(network_type nettype);
+
+  /**
+   * @brief Get network type from human-readable name
+   * @param name One of ["mainnet", "testnet", "stagenet", "fakechain"]
+   * @return Network type, or UNDEFINED if name is not recognized
+   */
+  network_type get_network_type_from_name(const std::string &name);
 
   bool operator ==(const cryptonote::transaction& a, const cryptonote::transaction& b);
   bool operator ==(const cryptonote::block& a, const cryptonote::block& b);
@@ -150,4 +154,3 @@ namespace cryptonote {
 }
 
 bool parse_hash256(const std::string &str_hash, crypto::hash& hash);
-

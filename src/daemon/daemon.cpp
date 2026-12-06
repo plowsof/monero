@@ -28,6 +28,8 @@
 //
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
+#include <atomic>
+#include <csignal>
 #include <memory>
 #include <stdexcept>
 #include <boost/algorithm/string/split.hpp>
@@ -61,6 +63,16 @@ namespace daemonize {
 
 namespace
 {
+#ifndef _WIN32
+  std::atomic<bool> reopen_log_requested{false};
+  static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "SIGUSR1 requires a lock-free atomic flag");
+
+  void request_log_reopen(int)
+  {
+    reopen_log_requested.store(true, std::memory_order_relaxed);
+  }
+#endif
+
   void verify_zmq_rpc_bind(const boost::program_options::variables_map& vm)
   {
     std::string bind_ip = command_line::get_arg(vm, daemon_args::arg_zmq_rpc_bind_ip);
@@ -81,7 +93,8 @@ namespace
     {
       throw std::runtime_error{
         std::string{"--"} + daemon_args::arg_zmq_rpc_bind_ip.name +
-        " permits inbound unencrypted external connections. Consider SSH tunnel or SSL proxy instead. Override with --" +
+        " permits inbound unencrypted external connections. Exposing ZMQ RPC to untrusted clients is unsafe, "
+        "even in restricted mode. Limit access to trusted clients, for example with an SSH tunnel. Override with --" +
         daemon_args::arg_confirm_zmq_rpc_external_bind.name
       };
     }
@@ -92,7 +105,7 @@ struct zmq_internals
 {
   explicit zmq_internals(t_core& core, t_p2p& p2p, const bool restricted)
     : rpc_handler{core.get(), p2p.get(), restricted}
-    , server{rpc_handler}
+    , server{rpc_handler, restricted}
   {}
 
   cryptonote::rpc::DaemonHandler rpc_handler;
@@ -124,12 +137,15 @@ public:
     const auto main_rpc_port = command_line::get_arg(vm, cryptonote::core_rpc_server::arg_rpc_bind_port);
     const auto restricted_rpc_port_arg = cryptonote::core_rpc_server::arg_rpc_restricted_bind_port;
     const bool has_restricted_rpc_port_arg = !command_line::is_arg_defaulted(vm, restricted_rpc_port_arg);
-    rpcs.emplace_back(new t_rpc{vm, core, p2p, restricted, main_rpc_port, "core"});
+    const bool restricted_no_login = command_line::get_arg(vm, cryptonote::core_rpc_server::arg_rpc_restricted_no_login);
+    if (restricted_no_login && !has_restricted_rpc_port_arg)
+      throw std::runtime_error("--rpc-restricted-no-login requires --rpc-restricted-bind-port");
+    rpcs.emplace_back(new t_rpc{vm, core, p2p, restricted, main_rpc_port, "core", false});
 
     if(has_restricted_rpc_port_arg)
     {
       auto restricted_rpc_port = command_line::get_arg(vm, restricted_rpc_port_arg);
-      rpcs.emplace_back(new t_rpc{vm, core, p2p, true, restricted_rpc_port, "restricted"});
+      rpcs.emplace_back(new t_rpc{vm, core, p2p, true, restricted_rpc_port, "restricted", restricted_no_login});
     }
 
     if (!command_line::get_arg(vm, daemon_args::arg_zmq_rpc_disabled))
@@ -235,14 +251,36 @@ bool t_daemon::run(bool interactive)
     throw std::runtime_error{"Can't run stopped daemon"};
   }
 
+#ifndef _WIN32
+  reopen_log_requested.store(false, std::memory_order_relaxed);
+  struct sigaction reopen_action = {};
+  reopen_action.sa_handler = request_log_reopen;
+  reopen_action.sa_flags = SA_RESTART;
+  sigemptyset(&reopen_action.sa_mask);
+  struct sigaction previous_action = {};
+  const bool reopen_signal_installed = sigaction(SIGUSR1, &reopen_action, &previous_action) == 0;
+  const epee::scope_guard restore_reopen_signal([&] {
+    if (reopen_signal_installed)
+      sigaction(SIGUSR1, &previous_action, nullptr);
+  });
+  if (!reopen_signal_installed)
+    MWARNING("Failed to install SIGUSR1 log reopen handler");
+#endif
+
   std::atomic<bool> stop(false), shutdown(false);
   boost::thread stop_thread = boost::thread([&stop, &shutdown, this] {
     while (!stop)
+    {
+#ifndef _WIN32
+      if (reopen_log_requested.exchange(false, std::memory_order_relaxed) && !mlog_reopen())
+        MERROR("Failed to reopen the log file after SIGUSR1");
+#endif
       epee::misc_utils::sleep_no_w(100);
+    }
     if (shutdown)
       this->stop_p2p();
   });
-  epee::misc_utils::auto_scope_leave_caller scope_exit_handler = epee::misc_utils::create_scope_leave_handler([&](){
+  const epee::scope_guard scope_exit_handler([&](){
     stop = true;
     stop_thread.join();
   });

@@ -42,6 +42,7 @@ const char* Message::STATUS_RETRY = "Retry";
 const char* Message::STATUS_FAILED = "Failed";
 const char* Message::STATUS_BAD_REQUEST = "Invalid request type";
 const char* Message::STATUS_BAD_JSON = "Malformed json";
+const char* Message::STATUS_REQUEST_TOO_LARGE = "Request too large";
 
 namespace
 {
@@ -91,8 +92,9 @@ FullMessage::FullMessage(std::string&& json_string, bool request)
 {
   /* Insitu parsing does not copy data from `contents` to DOM,
      accelerating string heavy content. */
-  doc.ParseInsitu<rapidjson::kParseIterativeFlag>(std::addressof(contents[0]));
-  if (doc.HasParseError() || !doc.IsObject())
+  rapidjson::InsituStringStream stream{std::addressof(contents[0])};
+  doc.ParseStream<rapidjson::kParseIterativeFlag | rapidjson::kParseInsituFlag>(stream);
+  if (doc.HasParseError() || stream.Tell() != contents.size() || !doc.IsObject())
   {
     throw cryptonote::json::PARSE_FAIL();
   }
@@ -116,7 +118,8 @@ FullMessage::FullMessage(std::string&& json_string, bool request)
 
 std::string FullMessage::getRequestType() const
 {
-  return get_method_field(doc).GetString();
+  const rapidjson::Value& method = get_method_field(doc);
+  return {method.GetString(), method.GetStringLength()};
 }
 
 const rapidjson::Value& FullMessage::getMessage() const
@@ -242,6 +245,15 @@ epee::byte_slice BAD_JSON(const std::string& error_details)
   Message fail;
   fail.status = Message::STATUS_BAD_JSON;
   fail.error_details = error_details;
+  return FullMessage::getResponse(fail, invalid);
+}
+
+epee::byte_slice REQUEST_TOO_LARGE()
+{
+  rapidjson::Value invalid;
+  Message fail;
+  fail.status = Message::STATUS_REQUEST_TOO_LARGE;
+  fail.error_details = "Request exceeds maximum message size.";
   return FullMessage::getResponse(fail, invalid);
 }
 

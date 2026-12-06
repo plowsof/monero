@@ -146,7 +146,7 @@ void fromJsonValue(const rapidjson::Value& val, std::string& str)
     throw WRONG_TYPE("string");
   }
 
-  str = val.GetString();
+  str.assign(val.GetString(), val.GetStringLength());
 }
 
 void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const std::vector<std::uint8_t>& src)
@@ -303,7 +303,7 @@ void fromJsonValue(const rapidjson::Value& val, cryptonote::transaction& tx)
   }
 
   const auto& rsig = tx.rct_signatures;
-  if (!cryptonote::is_coinbase(tx) && rsig.p.bulletproofs.empty() && rsig.p.bulletproofs_plus.empty() && rsig.p.rangeSigs.empty() && rsig.p.MGs.empty() && rsig.get_pseudo_outs().empty() && sigs == val.MemberEnd())
+  if (!tx.is_coinbase() && rsig.p.bulletproofs.empty() && rsig.p.bulletproofs_plus.empty() && rsig.p.rangeSigs.empty() && rsig.p.MGs.empty() && rsig.get_pseudo_outs().empty() && sigs == val.MemberEnd())
     tx.pruned = true;
 }
 
@@ -527,23 +527,29 @@ void fromJsonValue(const rapidjson::Value& val, cryptonote::txout_to_script& txo
 }
 
 
-void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::txout_to_scripthash& txout)
+void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::txout_to_carrot_v1& txout)
 {
   dest.StartObject();
 
-  INSERT_INTO_JSON_OBJECT(dest, hash, txout.hash);
+  INSERT_INTO_JSON_OBJECT(dest, key, txout.key);
+  // TODO: the rest of Carrot
+  // INSERT_INTO_JSON_OBJECT(dest, view_tag, txout.view_tag);
+  // INSERT_INTO_JSON_OBJECT(dest, encrypted_janus_anchor, txout.encrypted_janus_anchor);
 
   dest.EndObject();
 }
 
-void fromJsonValue(const rapidjson::Value& val, cryptonote::txout_to_scripthash& txout)
+void fromJsonValue(const rapidjson::Value& val, cryptonote::txout_to_carrot_v1& txout)
 {
   if (!val.IsObject())
   {
     throw WRONG_TYPE("json object");
   }
 
-  GET_FROM_JSON_OBJECT(val, txout.hash, hash);
+  GET_FROM_JSON_OBJECT(val, txout.key, key);
+  // TODO: the rest of Carrot
+  // GET_FROM_JSON_OBJECT(val, txout.view_tag, view_tag);
+  // GET_FROM_JSON_OBJECT(val, txout.encrypted_janus_anchor, encrypted_janus_anchor);
 }
 
 
@@ -610,9 +616,9 @@ void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::t
     {
       INSERT_INTO_JSON_OBJECT(dest, to_script, output);
     }
-    void operator()(cryptonote::txout_to_scripthash const& output) const
+    void operator()(cryptonote::txout_to_carrot_v1 const& output) const
     {
-      INSERT_INTO_JSON_OBJECT(dest, to_scripthash, output);
+      INSERT_INTO_JSON_OBJECT(dest, to_carrot_v1, output);
     }
   };
   boost::apply_visitor(add_output{dest}, txout.target);
@@ -656,9 +662,9 @@ void fromJsonValue(const rapidjson::Value& val, cryptonote::tx_out& txout)
       fromJsonValue(elem.value, tmpVal);
       txout.target = std::move(tmpVal);
     }
-    else if (elem.name == "to_scripthash")
+    else if (elem.name == "to_carrot_v1")
     {
-      cryptonote::txout_to_scripthash tmpVal;
+      cryptonote::txout_to_carrot_v1 tmpVal;
       fromJsonValue(elem.value, tmpVal);
       txout.target = std::move(tmpVal);
     }
@@ -1173,6 +1179,11 @@ void fromJsonValue(const rapidjson::Value& val, rct::rctSig& sig)
   const auto prunable = val.FindMember("prunable");
   if (prunable != val.MemberEnd())
   {
+    if (!prunable->value.IsObject())
+    {
+      throw WRONG_TYPE("json object");
+    }
+
     rct::keyV pseudo_outs = std::move(sig.get_pseudo_outs());
 
     GET_FROM_JSON_OBJECT(prunable->value, sig.p.rangeSigs, range_proofs);

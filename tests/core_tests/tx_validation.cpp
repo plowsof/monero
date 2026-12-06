@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2024, The Monero Project
+// Copyright (c) 2014-2026, The Monero Project
 // 
 // All rights reserved.
 // 
@@ -55,7 +55,7 @@ namespace
 
     void step2_fill_inputs(const account_keys& sender_account_keys, const std::vector<tx_source_entry>& sources)
     {
-      BOOST_FOREACH(const tx_source_entry& src_entr, sources)
+      for (const tx_source_entry& src_entr : sources)
       {
         m_in_contexts.push_back(keypair());
         keypair& in_ephemeral = m_in_contexts.back();
@@ -71,7 +71,7 @@ namespace
         input_to_key.k_image = img;
 
         // fill outputs array and use relative offsets
-        BOOST_FOREACH(const tx_source_entry::output_entry& out_entry, src_entr.outputs)
+        for (const tx_source_entry::output_entry& out_entry : src_entr.outputs)
           input_to_key.key_offsets.push_back(out_entry.first);
 
         input_to_key.key_offsets = absolute_output_offsets_to_relative(input_to_key.key_offsets);
@@ -82,7 +82,7 @@ namespace
     void step3_fill_outputs(const std::vector<tx_destination_entry>& destinations)
     {
       size_t output_index = 0;
-      BOOST_FOREACH(const tx_destination_entry& dst_entr, destinations)
+      for (const tx_destination_entry& dst_entr : destinations)
       {
         crypto::key_derivation derivation;
         crypto::public_key out_eph_public_key;
@@ -109,12 +109,12 @@ namespace
       m_tx.signatures.clear();
 
       size_t i = 0;
-      BOOST_FOREACH(const tx_source_entry& src_entr, sources)
+      for (const tx_source_entry& src_entr : sources)
       {
         std::vector<const crypto::public_key*> keys_ptrs;
         std::vector<crypto::public_key> keys(src_entr.outputs.size());
         size_t j = 0;
-        BOOST_FOREACH(const tx_source_entry::output_entry& o, src_entr.outputs)
+        for (const tx_source_entry::output_entry& o : src_entr.outputs)
         {
           keys[j] = rct::rct2pk(o.second.dest);
           keys_ptrs.push_back(&keys[j]);
@@ -124,7 +124,7 @@ namespace
         m_tx.signatures.push_back(std::vector<crypto::signature>());
         std::vector<crypto::signature>& sigs = m_tx.signatures.back();
         sigs.resize(src_entr.outputs.size());
-        generate_ring_signature(m_tx_prefix_hash, boost::get<txin_to_key>(m_tx.vin[i]).k_image, keys_ptrs, m_in_contexts[i].sec, src_entr.real_output, sigs.data());
+        generate_ring_signature(m_tx_prefix_hash, boost::get<txin_to_key>(m_tx.vin[i]).k_image, keys_ptrs.data(), keys_ptrs.size(), m_in_contexts[i].sec, src_entr.real_output, sigs.data());
         i++;
       }
     }
@@ -746,7 +746,7 @@ bool gen_tx_output_is_not_txout_to_key::generate(std::vector<test_event_entry>& 
 
   builder.m_tx.vout.push_back(tx_out());
   builder.m_tx.vout.back().amount = 1;
-  builder.m_tx.vout.back().target = txout_to_scripthash();
+  builder.m_tx.vout.back().target = txout_to_carrot_v1();
 
   builder.step4_calc_hash();
   builder.step5_sign(sources);

@@ -35,6 +35,8 @@
 #include <system_error>
 
 #include "byte_slice.h"
+#include "net/parse.h"
+#include "rpc/message.h"
 #include "rpc/zmq_pub.h"
 
 #undef MONERO_DEFAULT_LOG_CATEGORY
@@ -46,9 +48,27 @@ namespace cryptonote
 namespace
 {
   constexpr const int num_zmq_threads = 1;
-  constexpr const std::int64_t max_message_size = 10 * 1024 * 1024; // 10 MiB
+  constexpr const std::int64_t max_frame_size = net::zmq::max_message_size;
   constexpr const std::chrono::seconds linger_timeout{2}; // wait period for pending out messages
   constexpr const int ipv6_option = 1;
+
+  bool is_local_endpoint(void* socket, boost::string_ref address)
+  {
+    if (address.starts_with("ipc://") || address.starts_with("inproc://"))
+      return true;
+
+    // Ask libzmq which IP it bound, including for interface names and wildcards.
+    char endpoint[256];
+    std::size_t size = sizeof(endpoint);
+    if (zmq_getsockopt(socket, ZMQ_LAST_ENDPOINT, endpoint, &size) != 0)
+      return false;
+
+    const net::scheme_and_authority bound{endpoint};
+    if (bound.scheme != "tcp")
+      return false;
+    const auto ip = net::get_network_address(bound.authority, 0);
+    return ip && ip->is_loopback();
+  }
 
   net::zmq::socket init_socket(void* context, int type, epee::span<const std::string> addresses)
   {
@@ -63,7 +83,7 @@ namespace
       return nullptr;
     }
 
-    if (zmq_setsockopt(out.get(), ZMQ_MAXMSGSIZE, std::addressof(max_message_size), sizeof(max_message_size)) != 0)
+    if (zmq_setsockopt(out.get(), ZMQ_MAXMSGSIZE, std::addressof(max_frame_size), sizeof(max_frame_size)) != 0)
     {
       MONERO_LOG_ZMQ_ERROR("Failed to set maximum incoming message size");
       return nullptr;
@@ -90,6 +110,11 @@ namespace
         return nullptr;
       }
       MINFO("ZMQ now listening at " << address);
+      if (!is_local_endpoint(out.get(), address))
+      {
+        MWARNING("[ZMQ " << (type == ZMQ_REP ? "RPC" : "PUB") << " at " << address << "] "
+          "Exposing this ZMQ endpoint to untrusted clients is unsafe.");
+      }
     }
 
     return out;
@@ -99,8 +124,9 @@ namespace
 namespace rpc
 {
 
-ZmqServer::ZmqServer(RpcHandler& h) :
+ZmqServer::ZmqServer(RpcHandler& h, const bool restricted) :
     handler(h),
+    restricted(restricted),
     context(zmq_init(num_zmq_threads)),
     rep_socket(nullptr),
     pub_socket(nullptr),
@@ -161,7 +187,15 @@ void ZmqServer::serve()
         state->relay_to_pub(relay.get(), pub.get());
 
       if (sockets[1].revents)
-        state->sub_request(MONERO_UNWRAP(net::zmq::receive(pub.get(), ZMQ_DONTWAIT)));
+      {
+        expect<std::string> message = net::zmq::receive(pub.get(), ZMQ_DONTWAIT);
+        if (message)
+          state->sub_request(*message);
+        else if (message == net::zmq::make_error_code(ETERM))
+          MONERO_THROW(message.error(), "ZMQ-PUB context terminated");
+        else if (message != net::zmq::make_error_code(EAGAIN))
+          MERROR("Read failure on ZMQ-PUB: " << message.error().message());
+      }
 
       if (!pub || sockets[2].revents)
       {
@@ -169,12 +203,22 @@ void ZmqServer::serve()
         if (!message)
         {
           // EAGAIN can occur when using `zmq_poll`, which doesn't inspect for message validity
-          if (message != net::zmq::make_error_code(EAGAIN))
-            MONERO_THROW(message.error(), "Read failure on ZMQ-RPC");
+          if (message == net::zmq::make_error_code(EMSGSIZE))
+          {
+            MERROR("ZMQ-RPC request exceeds maximum message size");
+            MONERO_UNWRAP(net::zmq::send(REQUEST_TOO_LARGE(), rep.get()));
+          }
+          else if (message == net::zmq::make_error_code(ETERM))
+            MONERO_THROW(message.error(), "ZMQ-RPC context terminated");
+          else if (message != net::zmq::make_error_code(EAGAIN))
+            MERROR("Read failure on ZMQ-RPC: " << message.error().message());
         }
         else // no errors
         {
-          MDEBUG("Received RPC request: \"" << *message << "\"");
+          if (restricted)
+            MDEBUG("Received RPC request");
+          else
+            MDEBUG("Received RPC request: \"" << *message << "\"");
           epee::byte_slice response = handler.handle(std::move(*message));
 
           const boost::string_ref response_view{reinterpret_cast<const char*>(response.data()), response.size()};

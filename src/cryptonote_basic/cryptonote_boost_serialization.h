@@ -114,9 +114,12 @@ namespace boost
   }
 
   template <class Archive>
-  inline void serialize(Archive &a, cryptonote::txout_to_scripthash &x, const boost::serialization::version_type ver)
+  inline void serialize(Archive &a, cryptonote::txout_to_carrot_v1 &x, const boost::serialization::version_type ver)
   {
-    a & x.hash;
+    a & x.key;
+    // TODO: the rest of Carrot
+    // a & x.view_tag.bytes;
+    // a & x.encrypted_janus_anchor.bytes;
   }
 
   template <class Archive>
@@ -294,15 +297,6 @@ namespace boost
   }
 
   template <class Archive>
-  inline void serialize(Archive &a, rct::multisig_out &x, const boost::serialization::version_type ver)
-  {
-    a & x.c;
-    if (ver < 1)
-      return;
-    a & x.mu_p;
-  }
-
-  template <class Archive>
   inline typename std::enable_if<Archive::is_loading::value, void>::type serializeOutPk(Archive &a, rct::ctkeyV &outPk_, const boost::serialization::version_type ver)
   {
     rct::keyV outPk;
@@ -427,4 +421,3 @@ namespace boost
 
 BOOST_CLASS_VERSION(rct::rctSigPrunable, 2)
 BOOST_CLASS_VERSION(rct::rctSig, 2)
-BOOST_CLASS_VERSION(rct::multisig_out, 1)

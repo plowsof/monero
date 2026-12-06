@@ -34,7 +34,6 @@ set(unit_tests_sources
   blockchain_db.cpp
   block_queue.cpp
   block_reward.cpp
-  bootstrap_node_selector.cpp
   bulletproofs.cpp
   bulletproofs_plus.cpp
   canonical_amounts.cpp
@@ -43,6 +42,7 @@ set(unit_tests_sources
   command_line.cpp
   crypto.cpp
   cryptonote_format_utils.cpp
+  curve_trees.cpp
   decompose_amount_into_digits.cpp
   device.cpp
   difficulty.cpp
@@ -54,6 +54,7 @@ set(unit_tests_sources
   epee_serialization.cpp
   epee_utils.cpp
   expect.cpp
+  fcmp_pp.cpp
   json_serialization.cpp
   get_xtype_from_string.cpp
   hashchain.cpp
@@ -100,12 +101,15 @@ set(unit_tests_sources
   output_selection.cpp
   vercmp.cpp
   ringdb.cpp
+  wallet_pool.cpp
   wallet_storage.cpp
   wipeable_string.cpp
   is_hdd.cpp
   aligned.cpp
   rpc_version_str.cpp
-  zmq_rpc.cpp)
+  x25519.cpp
+  zmq_rpc.cpp
+  i2p_sam.cpp)
 
 set(unit_tests_headers
   unit_tests_utils.h)
@@ -121,13 +125,14 @@ target_link_libraries(unit_tests
     daemon_messages
     daemon_rpc_server
     blockchain_db
+    fcmp_pp
     lmdb_lib
     rpc
     net
     serialization
-    seraphis_crypto
     wallet
     p2p
+    tests_common
     version
     ${Boost_CHRONO_LIBRARY}
     ${Boost_THREAD_LIBRARY}
@@ -135,6 +140,9 @@ target_link_libraries(unit_tests
     ${CMAKE_THREAD_LIBS_INIT}
     ${EXTRA_LIBRARIES}
     PkgConfig::libzmq)
+if (EPEE_READLINE)
+  target_link_libraries(unit_tests PRIVATE epee_readline)
+endif()
 set_property(TARGET unit_tests
   PROPERTY
     FOLDER "tests")

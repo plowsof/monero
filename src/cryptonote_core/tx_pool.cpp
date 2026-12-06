@@ -1,4 +1,4 @@
-// Copyright (c) 2014-2024, The Monero Project
+// Copyright (c) 2014-2026, The Monero Project
 //
 // All rights reserved.
 //
@@ -36,12 +36,10 @@
 
 #include "tx_pool.h"
 #include "cryptonote_tx_utils.h"
-#include "cryptonote_basic/events.h"
 #include "cryptonote_config.h"
 #include "blockchain.h"
 #include "blockchain_db/locked_txn.h"
 #include "blockchain_db/blockchain_db.h"
-#include "int-util.h"
 #include "misc_language.h"
 #include "misc_log_ex.h"
 #include "tx_verification_utils.h"
@@ -107,19 +105,44 @@ namespace cryptonote
       return d;
     }
 
-    uint64_t template_accept_threshold(uint64_t amount)
-    {
-      return amount * ACCEPT_THRESHOLD;
-    }
-
     // external lock must be held for the comparison+set to work properly
     void set_if_less(std::atomic<time_t>& next_check, const time_t candidate) noexcept
     {
       if (candidate < next_check.load(std::memory_order_relaxed))
         next_check = candidate;
     }
+
+    // Computes the transaction's prunable hash once at insertion time, so RPC
+    // lookups don't need to recompute it on every call. Version 1 transactions
+    // don't have a prunable part, so `null_hash` is correct for them as well.
+    void cache_prunable_hash(const transaction& tx, const cryptonote::blobdata& blob, txpool_tx_meta_t& meta)
+    {
+      if (tx.pruned)
+      {
+        if (tx.is_prunable_hash_valid())
+        {
+          meta.prunable_hash = tx.prunable_hash;
+          meta.prunable_hash_valid = true;
+        }
+        else
+        {
+          meta.prunable_hash = crypto::null_hash;
+          meta.prunable_hash_valid = false;
+        }
+        return;
+      }
+      if (tx.version == 1)
+      {
+        meta.prunable_hash = crypto::null_hash;
+        meta.prunable_hash_valid = true;
+        return;
+      }
+      const cryptonote::blobdata_ref blob_ref{blob};
+      meta.prunable_hash_valid = calculate_transaction_prunable_hash(tx, &blob_ref, meta.prunable_hash);
+      if (!meta.prunable_hash_valid)
+        meta.prunable_hash = crypto::null_hash;
+    }
   }
-  //---------------------------------------------------------------------------------
   //---------------------------------------------------------------------------------
   tx_memory_pool::tx_memory_pool(Blockchain& bchs): m_blockchain(bchs), m_cookie(0), m_txpool_max_weight(DEFAULT_TXPOOL_MAX_WEIGHT), m_txpool_weight(0), m_mine_stem_txes(false), m_next_check(std::time(nullptr))
   {
@@ -154,23 +177,14 @@ namespace cryptonote
       // not clear if we should set that, since verifivation (sic) did not fail before, since
       // the tx was accepted before timing out.
       tvc.m_verifivation_failed = true;
+      tvc.m_no_drop_offense = true;
       return false;
     }
 
-    if (version != nic_verified_hf_version && !cryptonote::ver_non_input_consensus(tx, tvc, version))
-    {
-      LOG_PRINT_L1("transaction " << id << " failed non-input consensus rule checks");
-      tvc.m_verifivation_failed = true; // should already be set, but just in case
-      return false;
-    }
-
-    uint64_t fee;
+    const uint64_t fee = get_tx_fee(tx);
     bool fee_good = false;
     try
     {
-      // get_tx_fee() can throw. It shouldn't throw because we check preconditions in
-      // ver_non_input_consensus(), but let's put it in a try block just in case.
-      fee = get_tx_fee(tx);
       fee_good = kept_by_block || m_blockchain.check_fee(tx_weight, fee);
     }
     catch(...) {}
@@ -217,6 +231,27 @@ namespace cryptonote
       }
     }
 
+    // Do more expensive verification after plausible no-drop offenses
+    if (version != nic_verified_hf_version)
+    {
+      if (cryptonote::ver_non_input_consensus(tx, tvc, version))
+      {
+        nic_verified_hf_version = version;
+      }
+      else // NIC failure for *this* HF version
+      {
+        // If kept-by-block tx fails, let it pass if if previously verified for
+        // *some* HF version. We may be trying to add a tx back to the mempool
+        // during reorg across HF boundaries. Otherwise, we fail the tx now.
+        if (!kept_by_block || 0 == nic_verified_hf_version)
+        {
+          LOG_PRINT_L1("transaction " << id << " failed non-input consensus rule checks");
+          tvc.m_verifivation_failed = true; // should already be set, but just in case
+          return false;
+        }
+      }
+    }
+
     // assume failure during verification steps until success is certain
     tvc.m_verifivation_failed = true;
 
@@ -225,9 +260,17 @@ namespace cryptonote
     crypto::hash max_used_block_id = null_hash;
     uint64_t max_used_block_height = 0;
     cryptonote::txpool_tx_meta_t meta{};
+    meta.nic_verified_hf_version = nic_verified_hf_version;
+    meta.nic_failed_hf_version = 0;
     meta.valid_input_verification_id = valid_input_verification_id;
+
+    crypto::hash invalid_input_verification_id = crypto::null_hash;
+    const auto invalid_input_it = m_invalid_input_verification_ids.find(id);
+    if (invalid_input_it != m_invalid_input_verification_ids.end())
+      invalid_input_verification_id = invalid_input_it->second;
+
     const bool ch_inp_res = check_tx_inputs([&tx]()->cryptonote::transaction&{ return tx; }, id,
-      meta.valid_input_verification_id, max_used_block_height, max_used_block_id, tvc, kept_by_block);
+      meta.valid_input_verification_id, invalid_input_verification_id, max_used_block_height, max_used_block_id, tvc, kept_by_block);
     if(!ch_inp_res)
     {
       // if the transaction was valid before (kept_by_block), then it
@@ -244,10 +287,11 @@ namespace cryptonote
         meta.last_relayed_time = time(NULL);
         meta.relayed = relayed;
         meta.set_relay_method(tx_relay);
-        meta.double_spend_seen = have_tx_keyimges_as_spent(tx, id);
+        meta.double_spend_seen = tvc.m_double_spend || have_tx_keyimges_as_spent(tx, id);
         meta.pruned = tx.pruned;
         meta.bf_padding = 0;
         memset(meta.padding, 0, sizeof(meta.padding));
+        cache_prunable_hash(tx, blob, meta);
         try
         {
           if (kept_by_block)
@@ -268,6 +312,10 @@ namespace cryptonote
         }
         tvc.m_verifivation_impossible = true;
         tvc.m_added_to_pool = true;
+
+        // Added to pool with invalid input
+        if (invalid_input_verification_id != crypto::null_hash)
+          m_invalid_input_verification_ids[id] = invalid_input_verification_id;
       }else
       {
         LOG_PRINT_L1("tx used wrong inputs, rejected");
@@ -302,9 +350,10 @@ namespace cryptonote
         {
           using clock = std::chrono::system_clock;
           auto last_relayed_time = std::numeric_limits<decltype(meta.last_relayed_time)>::max();
-          if (tx_relay == relay_method::forward)
+          if (tx_relay == relay_method::forward || tx_relay == relay_method::stem)
           {
-            last_relayed_time = clock::to_time_t(clock::now() + crypto::random_poisson_seconds{forward_delay_average}());
+            const auto delay = tx_relay == relay_method::forward ? forward_delay_average : dandelionpp_embargo_average;
+            last_relayed_time = clock::to_time_t(clock::now() + crypto::random_poisson_seconds{delay}());
             set_if_less(m_next_check, time_t(last_relayed_time));
           }
           // else the `set_relayed` function will adjust the time accordingly later
@@ -323,6 +372,8 @@ namespace cryptonote
           meta.pruned = tx.pruned;
           meta.bf_padding = 0;
           memset(meta.padding, 0, sizeof(meta.padding));
+          if (!meta.prunable_hash_valid)
+            cache_prunable_hash(tx, blob, meta);
 
           if (!insert_key_images(tx, id, tx_relay))
             return false;
@@ -371,18 +422,6 @@ namespace cryptonote
       nic_verified_hf_version, valid_input_verification_id);
   }
   //---------------------------------------------------------------------------------
-  size_t tx_memory_pool::get_txpool_weight() const
-  {
-    CRITICAL_REGION_LOCAL(m_transactions_lock);
-    return m_txpool_weight;
-  }
-  //---------------------------------------------------------------------------------
-  void tx_memory_pool::set_txpool_max_weight(size_t bytes)
-  {
-    CRITICAL_REGION_LOCAL(m_transactions_lock);
-    m_txpool_max_weight = bytes;
-  }
-  //---------------------------------------------------------------------------------
   void tx_memory_pool::reduce_txpool_weight(size_t weight)
   {
     if (weight > m_txpool_weight)
@@ -419,7 +458,7 @@ namespace cryptonote
         break;
       try
       {
-        const crypto::hash &txid = it->get_right();
+        const crypto::hash txid = it->get_right();
         txpool_tx_meta_t meta;
         if (!m_blockchain.get_txpool_tx_meta(txid, meta))
         {
@@ -475,27 +514,43 @@ namespace cryptonote
   //---------------------------------------------------------------------------------
   bool tx_memory_pool::insert_key_images(const transaction_prefix &tx, const crypto::hash &id, relay_method tx_relay)
   {
+    bool previously_private = false;
+
+    // collect key images for existing TXID, *should* be empty or matches set in `tx`
+    std::unordered_set<crypto::key_image> existing_tx_key_images;
+    existing_tx_key_images.reserve(tx.vin.size());
+    const auto existing_tx_range = m_spent_key_images.right.equal_range(id);
+    for (auto it = existing_tx_range.first; it != existing_tx_range.second; ++it) {
+      existing_tx_key_images.insert(it->second);
+    }
+
     for(const auto& in: tx.vin)
     {
       CHECKED_GET_SPECIFIC_VARIANT(in, const txin_to_key, txin, false);
-      std::unordered_set<crypto::hash>& kei_image_set = m_spent_key_images[txin.k_image];
 
       // Only allow multiple txes per key-image if kept-by-block. Only allow
       // the same txid if going from local/stem->fluff.
 
       if (tx_relay != relay_method::block)
       {
-        const bool one_txid =
-          (kei_image_set.empty() || (kei_image_set.size() == 1 && *(kei_image_set.cbegin()) == id));
-        CHECK_AND_ASSERT_MES(one_txid, false, "internal error: tx_relay=" << unsigned(tx_relay)
-                                           << ", kei_image_set.size()=" << kei_image_set.size() << ENDL << "txin.k_image=" << txin.k_image << ENDL
-                                           << "tx_id=" << id);
+        const auto range = m_spent_key_images.left.equal_range(txin.k_image);
+        const auto it = range.first;
+        const bool no_other_tx = (it == range.second) || (it->second == id && std::next(it) == range.second);
+        CHECK_AND_ASSERT_MES(no_other_tx, false,
+          "insert_key_images: trying to insert multiple non-kept-by-block tx for existing key image:" << ENDL
+          << "  tx_relay=" << unsigned(tx_relay) << ENDL
+          << "  txin.k_image=" << txin.k_image << ENDL
+          << "  tx_id=" << id);
       }
 
-      const bool new_or_previously_private =
-        kei_image_set.insert(id).second ||
-        !m_blockchain.txpool_tx_matches_category(id, relay_category::legacy);
-      CHECK_AND_ASSERT_MES(new_or_previously_private, false, "internal error: try to insert duplicate iterator in key_image set");
+      if (!existing_tx_key_images.insert(txin.k_image).second)
+      {
+        if (!previously_private)
+          previously_private = !m_blockchain.txpool_tx_matches_category(id, relay_category::legacy);
+        CHECK_AND_ASSERT_MES(previously_private, false, "internal error: try to insert duplicate iterator in key_image set");
+      }
+      else
+        m_spent_key_images.insert(key_images_container::value_type(txin.k_image, id));
     }
     ++m_cookie;
     return true;
@@ -508,46 +563,19 @@ namespace cryptonote
   {
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
-    // ND: Speedup
-    for(const txin_v& vi: tx.vin)
-    {
-      CHECKED_GET_SPECIFIC_VARIANT(vi, const txin_to_key, txin, false);
-      auto it = m_spent_key_images.find(txin.k_image);
-      CHECK_AND_ASSERT_MES(it != m_spent_key_images.end(), false, "failed to find transaction input in key images. img=" << txin.k_image << ENDL
-                                    << "transaction id = " << actual_hash);
-      std::unordered_set<crypto::hash>& key_image_set =  it->second;
-      CHECK_AND_ASSERT_MES(key_image_set.size(), false, "empty key_image set, img=" << txin.k_image << ENDL
-        << "transaction id = " << actual_hash);
 
-      auto it_in_set = key_image_set.find(actual_hash);
-      CHECK_AND_ASSERT_MES(it_in_set != key_image_set.end(), false, "transaction id not found in key_image set, img=" << txin.k_image << ENDL
-        << "transaction id = " << actual_hash);
-      key_image_set.erase(it_in_set);
-      if(!key_image_set.size())
-      {
-        //it is now empty hash container for this key_image
-        m_spent_key_images.erase(it);
-      }
+    const size_t n_kis_erased = m_spent_key_images.right.erase(actual_hash);
+    CHECK_AND_ASSERT_MES(n_kis_erased == tx.vin.size(), false,
+      "Erased wrong number of TXID<->KI entries in in-memory cache for TXID" << actual_hash
+      << ". Expected " << tx.vin.size() << " vs actual " << n_kis_erased);
 
-    }
     ++m_cookie;
     return true;
   }
   //---------------------------------------------------------------------------------
-  bool tx_memory_pool::take_tx(const crypto::hash &id,
-    transaction &tx,
-    cryptonote::blobdata &txblob,
-    size_t& tx_weight,
-    uint64_t& fee,
-    crypto::hash &valid_input_verification_id,
-    bool &relayed,
-    bool &do_not_relay,
-    bool &double_spend_seen,
-    bool &pruned,
+  bool tx_memory_pool::drop_tx(const crypto::hash &id,
     const bool suppress_missing_msgs)
   {
-    valid_input_verification_id = crypto::null_hash;
-
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
 
@@ -560,38 +588,31 @@ namespace cryptonote
       {
         if (!suppress_missing_msgs)
         {
-          MERROR("Failed to find tx_meta in txpool");
+          MERROR("Failed to find tx_meta in txpool: " << id);
         }
         return false;
       }
-      txblob = m_blockchain.get_txpool_tx_blob(id, relay_category::all);
       auto ci = m_parsed_tx_cache.find(id);
+      transaction_prefix tx_prefix;
       if (ci != m_parsed_tx_cache.end())
       {
-        tx = ci->second;
-      }
-      else if (!(meta.pruned ? parse_and_validate_tx_base_from_blob(txblob, tx) : parse_and_validate_tx_from_blob(txblob, tx)))
-      {
-        MERROR("Failed to parse tx from txpool");
-        return false;
+        tx_prefix = ci->second;
       }
       else
       {
-        tx.set_hash(id);
+        const blobdata tx_blob = m_blockchain.get_txpool_tx_blob(id, relay_category::all);
+        if (!parse_and_validate_tx_prefix_from_blob(tx_blob, tx_prefix))
+        {
+          MERROR("Failed to parse tx from txpool: " << id);
+          return false;
+        }
       }
-      tx_weight = meta.weight;
-      fee = meta.fee;
-      relayed = meta.relayed;
-      do_not_relay = meta.do_not_relay;
-      double_spend_seen = meta.double_spend_seen;
-      pruned = meta.pruned;
-      valid_input_verification_id = meta.valid_input_verification_id;
       sensitive = !meta.matches(relay_category::broadcasted);
 
       // remove first, in case this throws, so key images aren't removed
       m_blockchain.remove_txpool_tx(id);
-      reduce_txpool_weight(tx_weight);
-      remove_transaction_keyimages(tx, id);
+      reduce_txpool_weight(meta.weight);
+      remove_transaction_keyimages(tx_prefix, id);
       lock.commit();
     }
     catch (const std::exception &e)
@@ -605,7 +626,7 @@ namespace cryptonote
     return true;
   }
   //---------------------------------------------------------------------------------
-  bool tx_memory_pool::get_transaction_info(const crypto::hash &txid, tx_details &td, bool include_sensitive_data, bool include_blob) const
+  bool tx_memory_pool::get_transaction_info(const crypto::hash &txid, tx_details &td, bool include_sensitive_data) const
   {
     PERF_TIMER(get_transaction_info);
     CRITICAL_REGION_LOCAL(m_transactions_lock);
@@ -613,7 +634,7 @@ namespace cryptonote
 
     try
     {
-      LockedTXN lock(m_blockchain.get_db());
+      const db_rtxn_guard lock(&m_blockchain.get_db());
       txpool_tx_meta_t meta;
       if (!m_blockchain.get_txpool_tx_meta(txid, meta))
       {
@@ -625,22 +646,11 @@ namespace cryptonote
         // We don't want sensitive data && the tx is sensitive, so no need to return it
         return false;
       }
-      cryptonote::blobdata txblob = m_blockchain.get_txpool_tx_blob(txid, relay_category::all);
-      auto ci = m_parsed_tx_cache.find(txid);
-      if (ci != m_parsed_tx_cache.end())
-      {
-        td.tx = ci->second;
-      }
-      else if (!(meta.pruned ? parse_and_validate_tx_base_from_blob(txblob, td.tx) : parse_and_validate_tx_from_blob(txblob, td.tx)))
-      {
-        MERROR("Failed to parse tx from txpool");
-        return false;
-      }
-      else
-      {
-        td.tx.set_hash(txid);
-      }
-      td.blob_size = txblob.size();
+
+      // Fetch tx blob
+      td.tx_blob = m_blockchain.get_txpool_tx_blob(txid, relay_category::all);
+
+      // Fill in other details from meta entry
       td.weight = meta.weight;
       td.fee = meta.fee;
       td.max_used_block_id = meta.max_used_block_id;
@@ -653,8 +663,11 @@ namespace cryptonote
       td.relayed = meta.relayed;
       td.do_not_relay = meta.do_not_relay;
       td.double_spend_seen = meta.double_spend_seen;
-      if (include_blob)
-        td.tx_blob = std::move(txblob);
+      td.pruned = meta.pruned;
+      td.prunable_hash = meta.prunable_hash;
+      td.prunable_hash_valid = meta.prunable_hash_valid;
+      td.nic_verified_hf_version = meta.nic_verified_hf_version;
+      td.valid_input_verification_id = meta.valid_input_verification_id;
     }
     catch (const std::exception &e)
     {
@@ -665,7 +678,7 @@ namespace cryptonote
     return true;
   }
   //------------------------------------------------------------------
-  bool tx_memory_pool::get_transactions_info(const epee::span<const crypto::hash> txids, std::vector<std::pair<crypto::hash, tx_details>>& txs, bool include_sensitive, size_t cumul_txblob_size_limit, size_t max_tx_count) const
+  bool tx_memory_pool::get_transactions_info(const epee::span<const crypto::hash> txids, std::vector<std::pair<crypto::hash, tx_details>>& txs, bool include_sensitive, size_t max_tx_count) const
   {
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
@@ -676,21 +689,15 @@ namespace cryptonote
       max_tx_count ? std::min(max_tx_count, txids.size()) : txids.size();
 
     txs.reserve(std::min<size_t>(max_allowed, 1000000)); // reserve limited to min(1 million, max_allowed)
-    size_t cumul_txblob_size = 0;
 
     for (size_t i = 0; i < txids.size() && txs.size() < max_allowed; ++i)
       {
         const crypto::hash &it{txids[i]};
         tx_details details;
-        const bool success = get_transaction_info(it, details, include_sensitive, true /*include_blob*/);
+        const bool success = get_transaction_info(it, details, include_sensitive);
         if (!success)
           continue;
 
-        if (cumul_txblob_size_limit &&
-            cumul_txblob_size + details.blob_size >= cumul_txblob_size_limit)
-          continue;
-
-        cumul_txblob_size += details.blob_size;
         txs.emplace_back(it, std::move(details));
       }
 
@@ -699,15 +706,22 @@ namespace cryptonote
   //---------------------------------------------------------------------------------
   bool tx_memory_pool::get_complement(std::vector<crypto::hash> hashes, std::vector<cryptonote::blobdata> &txes) const
   {
-    CRITICAL_REGION_LOCAL(m_transactions_lock);
-    CRITICAL_REGION_LOCAL1(m_blockchain);
-
     // Sort so we can do binary search later
     std::sort(hashes.begin(), hashes.end());
 
-    m_blockchain.for_all_txpool_txes([this, &hashes, &txes](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref*) {
+    CRITICAL_REGION_LOCAL(m_transactions_lock);
+    CRITICAL_REGION_LOCAL1(m_blockchain);
+
+    const uint8_t hf_version = m_blockchain.get_current_hard_fork_version();
+
+    m_blockchain.for_all_txpool_txes([this, &hashes, &txes, hf_version]
+      (const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref*)
+    {
       const auto tx_relay_method = meta.get_relay_method();
       if (tx_relay_method != relay_method::block && tx_relay_method != relay_method::fluff)
+        return true;
+
+      if (meta.nic_verified_hf_version != hf_version)
         return true;
 
       // Do binary search for our pool TXID in given list, skip to next if already present
@@ -739,7 +753,12 @@ namespace cryptonote
   //---------------------------------------------------------------------------------
   void tx_memory_pool::on_idle()
   {
-    m_remove_stuck_tx_interval.do_call([this](){return remove_stuck_transactions();});
+    m_remove_stuck_tx_interval.do_call([this]()
+    {
+      constexpr std::chrono::milliseconds max_verify_time{1000}; // Arbitrary. Less than idle interval
+      try { update_nic_tx_verification(max_verify_time); } catch (...) {}
+      return remove_stuck_transactions();
+    });
   }
   //---------------------------------------------------------------------------------
   sorted_tx_container::iterator tx_memory_pool::find_tx_in_sorted_container(const crypto::hash& id)
@@ -747,14 +766,142 @@ namespace cryptonote
     return m_txs_by_fee_and_receive_time.project_up(m_txs_by_fee_and_receive_time.right.find(id));
   }
   //---------------------------------------------------------------------------------
+  void tx_memory_pool::update_nic_tx_verification(const std::chrono::milliseconds &max_verify_time)
+  {
+    // Collect TXIDs of unverified and failed txs in mempool
+    const uint8_t hf_version = m_blockchain.get_current_hard_fork_version();
+    std::set<std::tuple<uint64_t, crypto::hash, uint64_t>> txs_to_nic_verify; // sorted by receive time
+    std::list<std::tuple<crypto::hash, bool>> ver_results;
+    m_blockchain.for_all_txpool_txes([&txs_to_nic_verify, &ver_results, hf_version]
+      (const crypto::hash &txid, const txpool_tx_meta_t &meta, const blobdata_ref*)
+    {
+      const bool unverified_for_this_hf = meta.nic_verified_hf_version != hf_version
+        && meta.nic_failed_hf_version != hf_version;
+      const bool failed_for_this_hf = meta.nic_failed_hf_version == hf_version;
+      if (unverified_for_this_hf)
+        txs_to_nic_verify.emplace(meta.receive_time, txid, meta.weight);
+      else if (failed_for_this_hf && !meta.kept_by_block)
+        ver_results.emplace_back(txid, false);
+      return true;
+    }, false, relay_category::all);
+
+    // Run ver_non_input_consensus() on txs
+    if (!txs_to_nic_verify.empty())
+    {
+      const auto verify_start_time = std::chrono::steady_clock::now();
+      size_t n_txs_verified = 0;
+      for (const auto &elem : txs_to_nic_verify)
+      {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - verify_start_time >= max_verify_time)
+        {
+          MDEBUG("Ending mempool NIC verification early because we ran out of time");
+          break;
+        }
+        else if (m_blockchain.get_current_hard_fork_version() != hf_version)
+        {
+          MDEBUG("Ending mempool NIC verification early because the current HF version changed");
+          break;
+        }
+
+        const crypto::hash &txid = std::get<1>(elem);
+
+        blobdata tx_blob;
+        if (!m_blockchain.get_txpool_tx_blob(txid, tx_blob, relay_category::all))
+          continue;
+        bool ver = true;
+        transaction tx;
+        if (!parse_and_validate_tx_from_blob(tx_blob, tx))
+          ver = false;
+        tx_verification_context tvc{};
+        if (ver && !ver_non_input_consensus(tx, tvc, hf_version))
+          ver = false;
+        ver_results.emplace_back(txid, ver);
+        ++n_txs_verified;
+      }
+      const auto verify_elapsed = std::chrono::steady_clock::now() - verify_start_time;
+      MDEBUG("Did NIC cleanup verification for " << n_txs_verified << " txs in "
+        << std::chrono::duration_cast<std::chrono::milliseconds>(verify_elapsed).count() << "ms");
+    }
+
+    // If no updates to try
+    if (ver_results.empty())
+      return;
+
+    // Concurrency / DB locks
+    const boost::lock_guard mempool_lock(m_transactions_lock);
+    const boost::lock_guard blockchain_block(m_blockchain);
+    LockedTXN lock(m_blockchain.get_db());
+
+    // Check whether verification is now "stale"
+    const uint8_t new_hf_version = m_blockchain.get_current_hard_fork_version();
+    const bool stale = new_hf_version != hf_version;
+    if (stale)
+    {
+      MDEBUG("Skipping mempool NIC removal/updates due to a change in the HF version");
+      return;
+    }
+
+    // Remove all txs which aren't kept by block and failed NIC verification
+    // Otherwise, update their meta to save their verification result
+    for (const auto &elem : ver_results)
+    {
+      const crypto::hash &txid = std::get<0>(elem);
+      try
+      {
+        txpool_tx_meta_t meta;
+        if (!m_blockchain.get_txpool_tx_meta(txid, meta))
+        {
+          MDEBUG("Transaction is no longer in txpool, skipping its NIC sweep: " << txid);
+          continue;
+        }
+        const bool did_verify_nic = std::get<1>(elem);
+        if (did_verify_nic)
+        {
+          if (meta.nic_verified_hf_version != hf_version)
+          {
+            // save verification success
+            meta.nic_verified_hf_version = hf_version;
+            m_blockchain.update_txpool_tx(txid, meta);
+          }
+          continue;
+        }
+        else if (meta.kept_by_block)
+        {
+          if (meta.nic_failed_hf_version != hf_version)
+          {
+            // save verification failure
+            meta.nic_failed_hf_version = hf_version;
+            m_blockchain.update_txpool_tx(txid, meta);
+          }
+          continue;
+        }
+        else
+        {
+          // Otherwise we got a NIC failure and it's not kept-by-block: we need to drop this tx
+          drop_tx(txid);
+        }
+      }
+      catch (const std::exception &e)
+      {
+        MWARNING("Failed to remove NIC-failed transaction: " << txid);
+        // ignore error
+      }
+    }
+
+    lock.commit();
+    ++m_cookie;
+  }
+  //---------------------------------------------------------------------------------
   //TODO: investigate whether boolean return is appropriate
   bool tx_memory_pool::remove_stuck_transactions()
   {
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
+    const uint64_t now = time(nullptr);
     std::list<std::pair<crypto::hash, uint64_t>> remove;
-    m_blockchain.for_all_txpool_txes([this, &remove](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref*) {
-      uint64_t tx_age = time(nullptr) - meta.receive_time;
+    m_blockchain.for_all_txpool_txes([this, &remove, now](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref*) {
+      const uint64_t tx_age = now >= meta.receive_time ? now - meta.receive_time : 0;
 
       if((tx_age > CRYPTONOTE_MEMPOOL_TX_LIVETIME && !meta.kept_by_block) ||
          (tx_age > CRYPTONOTE_MEMPOOL_TX_FROM_ALT_BLOCK_LIVETIME && meta.kept_by_block) )
@@ -811,14 +958,21 @@ namespace cryptonote
     if (uint64_t{std::numeric_limits<time_t>::max()} < now || time_t(now) < m_next_check)
       return false;
 
+    const uint8_t hf_version = m_blockchain.get_current_hard_fork_version();
+
     uint64_t next_check = clock::to_time_t(clock::from_time_t(time_t(now)) + max_relayable_check);
-    std::vector<std::pair<crypto::hash, txpool_tx_meta_t>> change_timestamps;
+    std::list<std::pair<crypto::hash, txpool_tx_meta_t>> change_timestamps;
 
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
-    LockedTXN lock(m_blockchain.get_db());
     txs.reserve(m_blockchain.get_txpool_tx_count());
-    m_blockchain.for_all_txpool_txes([this, now, &txs, &change_timestamps, &next_check](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref *){
+    m_blockchain.for_all_txpool_txes([&, this, now, hf_version](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref *){
+      if (meta.nic_verified_hf_version != hf_version)
+      {
+        MDEBUG("Skipping relaying tx " << txid << " due to it not being NIC-verified for v" << static_cast<int>(hf_version));
+        return true;
+      }
+
       // 0 fee transactions are never relayed
       if(!meta.pruned && meta.fee > 0 && !meta.do_not_relay)
       {
@@ -840,6 +994,8 @@ namespace cryptonote
           case relay_method::local:
           case relay_method::fluff:
           case relay_method::block:
+            if (!meta.relayed)
+              break; // if it hasn't been relayed yet, relay it
             if (now - meta.last_relayed_time <= get_relay_delay(meta.last_relayed_time, meta.receive_time))
               return true; // continue to next tx
             break;
@@ -865,16 +1021,32 @@ namespace cryptonote
       return true;
     }, false, relay_category::relayable);
 
-    for (auto& elem : change_timestamps)
+    if (!change_timestamps.empty())
     {
-      /* These transactions are still in forward or stem state, so the field
-         represents the next time a relay should be attempted. Will be
-         overwritten when the state is upgraded to stem, fluff or block. This
-         function is only called every ~2 minutes, so this resetting should be
-         unnecessary, but is primarily a precaution against potential changes
-	 to the callback routines. */
-      elem.second.last_relayed_time = now + get_relay_delay(elem.second.last_relayed_time, elem.second.receive_time);
-      m_blockchain.update_txpool_tx(elem.first, elem.second);
+      LockedTXN db_lock(m_blockchain.get_db());
+      bool made_an_update = false;
+      for (auto& elem : change_timestamps)
+      {
+        /* These transactions are still in forward or stem state, so the field
+          represents the next time a relay should be attempted. Will be
+          overwritten when the state is upgraded to stem, fluff or block. This
+          function is only called every ~2 minutes, so this resetting should be
+          unnecessary, but is primarily a precaution against potential changes
+          to the callback routines. */
+        elem.second.last_relayed_time = now + get_relay_delay(elem.second.last_relayed_time, elem.second.receive_time);
+        try
+        {
+          m_blockchain.update_txpool_tx(elem.first, elem.second);
+          made_an_update = true;
+        }
+        catch (...)
+        {
+          MDEBUG("Got an exception while updating txpool meta for relayable tx " << elem.first << ", ignoring...");
+          continue;
+        }
+      }
+      if (made_an_update)
+        db_lock.commit();
     }
 
     m_next_check = time_t(next_check);
@@ -972,7 +1144,7 @@ namespace cryptonote
     }, false, category);
   }
   //------------------------------------------------------------------
-  bool tx_memory_pool::get_pool_info(time_t start_time, bool include_sensitive, size_t max_tx_count, std::vector<std::pair<crypto::hash, tx_details>>& added_txs, std::vector<crypto::hash>& remaining_added_txids, std::vector<crypto::hash>& removed_txs, bool& incremental, size_t cumul_limit_size) const
+  bool tx_memory_pool::get_pool_info(time_t start_time, bool include_sensitive, size_t max_tx_count, std::vector<std::pair<crypto::hash, tx_details>>& added_txs, std::vector<crypto::hash>& remaining_added_txids, std::vector<crypto::hash>& removed_txs, bool& incremental) const
   {
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
@@ -1007,8 +1179,7 @@ namespace cryptonote
       LOG_PRINT_L2("Giving back the whole pool");
 
     // If incremental, handle removed TXIDs first since it's important that txs are removed
-    // from synchronizers' pools, and we need need to estimate how much space we have left to
-    // request full-bodied txs
+    // from synchronizers' pools.
     if (incremental)
     {
       std::multimap<time_t, removed_tx_info>::const_iterator rit = m_removed_txs_by_time.lower_bound(start_time);
@@ -1039,20 +1210,12 @@ namespace cryptonote
         txids.push_back(pit.first);
     }
 
-    // Estimate max cumulative size left for full tx blobs
-    const size_t removed_txids_clawback{32 * removed_txs.size()};
-    const size_t remaining_txids_clawback{32 * txids.size()};
-    const size_t added_tx_txid_clawback(32 * txids.size());
-    const size_t total_clawback{removed_txids_clawback + remaining_txids_clawback + added_tx_txid_clawback};
-    const size_t cumulative_txblob_size_limit{cumul_limit_size > total_clawback ? cumul_limit_size - total_clawback : 0};
-
-    // Perform TX info fetch, limited to max_tx_count and cumulative_txblob_size_limit
-    if (cumulative_txblob_size_limit && !txids.empty() && max_tx_count)
+    // Perform TX info fetch, limited to max_tx_count.
+    if (!txids.empty())
     {
       if (!get_transactions_info(epee::to_span(txids),
                                  added_txs,
                                  include_sensitive,
-                                 cumulative_txblob_size_limit,
                                  max_tx_count))
         return false;
     }
@@ -1086,70 +1249,10 @@ namespace cryptonote
     const relay_category category = include_sensitive ? relay_category::all : relay_category::broadcasted;
     backlog.reserve(m_blockchain.get_txpool_tx_count(include_sensitive));
     m_blockchain.for_all_txpool_txes([&backlog, now](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref *bd){
-      backlog.push_back({meta.weight, meta.fee, meta.receive_time - now});
+      const uint64_t age = now >= meta.receive_time ? now - meta.receive_time : 0;
+      backlog.push_back({meta.weight, meta.fee, age});
       return true;
     }, false, category);
-  }
-  //------------------------------------------------------------------
-  void tx_memory_pool::get_block_template_backlog(std::vector<tx_block_template_backlog_entry>& backlog, bool include_sensitive) const
-  {
-    CRITICAL_REGION_LOCAL(m_transactions_lock);
-    CRITICAL_REGION_LOCAL1(m_blockchain);
-
-    std::vector<tx_block_template_backlog_entry> tmp;
-    uint64_t total_weight = 0;
-
-    // First get everything from the mempool, filter it later
-    m_blockchain.for_all_txpool_txes([&tmp, &total_weight](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref*){
-      tmp.emplace_back(tx_block_template_backlog_entry{txid, meta.weight, meta.fee});
-      total_weight += meta.weight;
-      return true;
-    }, false, include_sensitive ? relay_category::all : relay_category::broadcasted);
-
-    // Limit backlog to 112.5% of current median weight. This is enough to mine a full block with the optimal block reward
-    const uint64_t median_weight = m_blockchain.get_current_cumulative_block_weight_median();
-    const uint64_t max_backlog_weight = median_weight + (median_weight / 8);
-
-    // If the total weight is too high, choose the best paying transactions
-    if (total_weight > max_backlog_weight)
-      std::stable_sort(tmp.begin(), tmp.end(), [](const auto& a, const auto& b){ return a.fee * b.weight > b.fee * a.weight; });
-
-    backlog.clear();
-    uint64_t w = 0;
-
-    std::unordered_set<crypto::key_image> k_images;
-
-    for (const tx_block_template_backlog_entry& e : tmp)
-    {
-      try
-      {
-        txpool_tx_meta_t meta;
-        if (!m_blockchain.get_txpool_tx_meta(e.id, meta))
-          continue;
-
-        cryptonote::blobdata txblob;
-        if (!m_blockchain.get_txpool_tx_blob(e.id, txblob, relay_category::all))
-          continue;
-
-        cryptonote::transaction tx;
-        if (is_transaction_ready_to_go(meta, e.id, txblob, tx))
-        {
-          if (have_key_images(k_images, tx))
-            continue;
-          append_key_images(k_images, tx);
-
-          backlog.push_back(e);
-          w += e.weight;
-          if (w > max_backlog_weight)
-            break;
-        }
-      }
-      catch (const std::exception &e)
-      {
-        MERROR("Failed to check transaction readiness: " << e.what());
-        // continue, not fatal
-      }
-    }
   }
   //------------------------------------------------------------------
   void tx_memory_pool::get_transaction_stats(struct txpool_stats& stats, bool include_sensitive) const
@@ -1172,13 +1275,14 @@ namespace cryptonote
       if (!meta.relayed)
         stats.num_not_relayed++;
       stats.fee_total += meta.fee;
-      if (!stats.oldest || meta.receive_time < stats.oldest)
-        stats.oldest = meta.receive_time;
-      if (meta.receive_time < now - 600)
+      const uint64_t receive_time = std::min(meta.receive_time, now);
+      if (!stats.oldest || receive_time < stats.oldest)
+        stats.oldest = receive_time;
+      if (receive_time < now - 600)
         stats.num_10m++;
       if (meta.last_failed_height)
         stats.num_failing++;
-      uint64_t age = now - meta.receive_time + (now == meta.receive_time);
+      const uint64_t age = now - receive_time + (now == receive_time);
       agebytes[age].txs++;
       agebytes[age].bytes += meta.weight;
       if (meta.double_spend_seen)
@@ -1239,15 +1343,14 @@ namespace cryptonote
   }
   //------------------------------------------------------------------
   //TODO: investigate whether boolean return is appropriate
-  bool tx_memory_pool::get_transactions_and_spent_keys_info(std::vector<tx_info>& tx_infos, std::vector<spent_key_image_info>& key_image_infos, bool include_sensitive_data) const
+  bool tx_memory_pool::get_transactions_and_spent_keys_info(std::vector<tx_info>& tx_infos, std::vector<spent_key_image_info>& key_image_infos) const
   {
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
-    const relay_category category = include_sensitive_data ? relay_category::all : relay_category::broadcasted;
-    const size_t count = m_blockchain.get_txpool_tx_count(include_sensitive_data);
+    const size_t count = m_blockchain.get_txpool_tx_count(true);
     tx_infos.reserve(count);
     key_image_infos.reserve(count);
-    m_blockchain.for_all_txpool_txes([&tx_infos, key_image_infos, include_sensitive_data](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref *bd){
+    m_blockchain.for_all_txpool_txes([&tx_infos, key_image_infos](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref *bd){
       tx_info txi;
       txi.id_hash = epee::string_tools::pod_to_hex(txid);
       txi.tx_blob = blobdata(bd->data(), bd->size());
@@ -1268,25 +1371,26 @@ namespace cryptonote
       txi.max_used_block_id_hash = epee::string_tools::pod_to_hex(meta.max_used_block_id);
       txi.last_failed_height = meta.last_failed_height;
       txi.last_failed_id_hash = epee::string_tools::pod_to_hex(meta.last_failed_id);
-      // In restricted mode we do not include this data:
-      txi.receive_time = include_sensitive_data ? meta.receive_time : 0;
+      txi.receive_time = meta.receive_time;
       txi.relayed = meta.relayed;
-      // In restricted mode we do not include this data:
-      txi.last_relayed_time = (include_sensitive_data && !meta.dandelionpp_stem) ? meta.last_relayed_time : 0;
+      txi.last_relayed_time = meta.dandelionpp_stem ? 0 : meta.last_relayed_time;
       txi.do_not_relay = meta.do_not_relay;
       txi.double_spend_seen = meta.double_spend_seen;
       tx_infos.push_back(std::move(txi));
       return true;
-    }, true, category);
+    }, true, relay_category::all);
 
-    for (const key_images_container::value_type& kee : m_spent_key_images) {
-      const crypto::key_image& k_image = kee.first;
-      const std::unordered_set<crypto::hash>& kei_image_set = kee.second;
+    for (auto ki_it = m_spent_key_images.left.begin(); ki_it != m_spent_key_images.left.end();) {
+      const crypto::key_image& k_image = ki_it->first;
+      const auto ki_range = m_spent_key_images.left.equal_range(k_image);
+      assert(ki_range.first == ki_it);
+      assert(ki_range.first != ki_range.second);
       spent_key_image_info ki;
       ki.id_hash = epee::string_tools::pod_to_hex(k_image);
-      for (const crypto::hash& tx_id_hash : kei_image_set)
+      for (; ki_it != ki_range.second; ++ki_it)
       {
-        if (m_blockchain.txpool_tx_matches_category(tx_id_hash, category))
+        const crypto::hash &tx_id_hash = ki_it->second;
+        if (m_blockchain.txpool_tx_matches_category(tx_id_hash, relay_category::all))
           ki.txs_hashes.push_back(epee::string_tools::pod_to_hex(tx_id_hash));
       }
 
@@ -1330,17 +1434,22 @@ namespace cryptonote
       return true;
     }, true, relay_category::broadcasted);
 
-    for (const key_images_container::value_type& kee : m_spent_key_images) {
+    for (auto ki_it = m_spent_key_images.left.begin(); ki_it != m_spent_key_images.left.end();) {
+      const crypto::key_image& k_image = ki_it->first;
+      const auto ki_range = m_spent_key_images.left.equal_range(k_image);
+      assert(ki_range.first == ki_it);
+      assert(ki_range.first != ki_range.second);
       std::vector<crypto::hash> tx_hashes;
-      const std::unordered_set<crypto::hash>& kei_image_set = kee.second;
-      for (const crypto::hash& tx_id_hash : kei_image_set)
+      for (; ki_it != ki_range.second; ++ki_it)
       {
+        const crypto::hash &tx_id_hash = ki_it->second;
         if (m_blockchain.txpool_tx_matches_category(tx_id_hash, relay_category::broadcasted))
           tx_hashes.push_back(tx_id_hash);
       }
 
       if (!tx_hashes.empty())
-        key_image_infos[kee.first] = std::move(tx_hashes);
+        key_image_infos[k_image] = std::move(tx_hashes);
+
     }
     return true;
   }
@@ -1355,12 +1464,9 @@ namespace cryptonote
     for (const auto& image : key_images)
     {
       bool is_spent = false;
-      const auto found = m_spent_key_images.find(image);
-      if (found != m_spent_key_images.end())
-      {
-        for (const crypto::hash& tx_hash : found->second)
-          is_spent |= m_blockchain.txpool_tx_matches_category(tx_hash, relay_category::broadcasted);
-      }
+      const auto ki_range = m_spent_key_images.left.equal_range(image);
+      for (auto ki_it = ki_range.first; ki_it != ki_range.second; ++ki_it)
+        is_spent |= m_blockchain.txpool_tx_matches_category(ki_it->second, relay_category::broadcasted);
       spent.push_back(is_spent);
     }
 
@@ -1410,7 +1516,9 @@ namespace cryptonote
     CRITICAL_REGION_LOCAL1(m_blockchain);
     for(const auto& in: tx.vin)
     {
-      CHECKED_GET_SPECIFIC_VARIANT(in, const txin_to_key, tokey_in, true);//should never fail
+      if (in.type() != typeid(txin_to_key))
+        continue;
+      const auto &tokey_in = boost::get<txin_to_key>(in);
       if(have_tx_keyimg_as_spent(tokey_in.k_image, txid))
          return true;
     }
@@ -1420,14 +1528,13 @@ namespace cryptonote
   bool tx_memory_pool::have_tx_keyimg_as_spent(const crypto::key_image& key_im, const crypto::hash& txid) const
   {
     CRITICAL_REGION_LOCAL(m_transactions_lock);
-    const auto found = m_spent_key_images.find(key_im);
-    if (found != m_spent_key_images.end() && !found->second.empty())
+    const auto ki_range = m_spent_key_images.left.equal_range(key_im);
+    for (auto ki_it = ki_range.first; ki_it != ki_range.second; ++ki_it)
     {
       // If another tx is using the key image, always return as spent.
       // See `insert_key_images`.
-      if (1 < found->second.size() || *(found->second.cbegin()) != txid)
+      if (ki_it->second != txid || m_blockchain.txpool_tx_matches_category(txid, relay_category::legacy))
         return true;
-      return m_blockchain.txpool_tx_matches_category(txid, relay_category::legacy);
     }
     return false;
   }
@@ -1445,6 +1552,7 @@ namespace cryptonote
   bool tx_memory_pool::check_tx_inputs(const std::function<cryptonote::transaction&(void)> &get_tx,
     const crypto::hash &txid,
     crypto::hash &valid_input_verification_id_inout,
+    crypto::hash &invalid_input_verification_id_inout,
     uint64_t &max_used_block_height,
     crypto::hash &max_used_block_id,
     tx_verification_context &tvc,
@@ -1461,81 +1569,85 @@ namespace cryptonote
         return std::get<0>(i->second);
       }
     }
-    bool ret = m_blockchain.check_tx_inputs(get_tx(), max_used_block_height, max_used_block_id, tvc, valid_input_verification_id_inout, kept_by_block);
+    bool ret = m_blockchain.check_tx_inputs(get_tx(), max_used_block_height, max_used_block_id, tvc, valid_input_verification_id_inout, invalid_input_verification_id_inout, kept_by_block);
     if (!kept_by_block)
       m_input_cache.insert(std::make_pair(txid, std::make_tuple(ret, tvc, max_used_block_height, max_used_block_id)));
     return ret;
   }
   //---------------------------------------------------------------------------------
-  bool tx_memory_pool::is_transaction_ready_to_go(txpool_tx_meta_t& txd, const crypto::hash &txid, const cryptonote::blobdata_ref& txblob, transaction &tx) const
+  bool tx_memory_pool::is_transaction_ready_to_go(txpool_tx_meta_t& txd,
+    const crypto::hash &txid,
+    const uint8_t hf_version) const
   {
-    struct transaction_parser
+    // NOTE: needs blockchain lock to be held
+
+    auto lazy_tx = [this, &txid, tx = transaction(), parsed = false]() mutable
+      -> transaction&
     {
-      transaction_parser(const cryptonote::blobdata_ref &txblob, const crypto::hash &txid, transaction &tx): txblob(txblob), txid(txid), tx(tx), parsed(false) {}
-      cryptonote::transaction &operator()()
+      if (!parsed)
       {
-        if (!parsed)
-        {
-          if (!parse_and_validate_tx_from_blob(txblob, tx))
-            throw std::runtime_error("failed to parse transaction blob");
-          tx.set_hash(txid);
-          parsed = true;
-        }
-        return tx;
+        const cryptonote::blobdata txblob = this->m_blockchain.get_txpool_tx_blob(txid, relay_category::all);
+        if (!parse_and_validate_tx_from_blob(txblob, tx))
+          throw std::runtime_error("failed to parse transaction blob");
+        tx.set_hash(txid);
+        parsed = true;
       }
-      const cryptonote::blobdata_ref &txblob;
-      const crypto::hash &txid;
-      transaction &tx;
-      bool parsed;
-    } lazy_tx(txblob, txid, tx);
+      return tx;
+    };
 
     const std::uint64_t top_block_height{m_blockchain.get_current_blockchain_height() - 1};
     const crypto::hash top_block_hash{m_blockchain.get_block_id_by_height(top_block_height)};
 
     if (txd.last_failed_id == top_block_hash)
       return false; // we are already sure that this tx isn't passing for this exact chain
+    if (txd.nic_failed_hf_version == hf_version)
+      return false; // we are already sure that this tx isn't passing for this HF version
+
+    crypto::hash invalid_input_verification_id = crypto::null_hash;
+    const auto invalid_input_it = m_invalid_input_verification_ids.find(txid);
+    if (invalid_input_it != m_invalid_input_verification_ids.end())
+      invalid_input_verification_id = invalid_input_it->second;
 
     tx_verification_context tvc{};
+
+    // try verify non-input consensus rules if not already verified for *current* HF version
+    const bool unverified = txd.nic_verified_hf_version != hf_version;
+    if (unverified)
+    {
+      const bool should_skip = m_blockchain.get_current_hard_fork_version() != hf_version;
+      if (should_skip)
+        return false;
+
+      if (!ver_non_input_consensus(lazy_tx(), tvc, hf_version))
+      {
+        txd.nic_failed_hf_version = hf_version;
+        txd.last_failed_height = top_block_height;
+        txd.last_failed_id = top_block_hash;
+        return false;
+      }
+      txd.nic_verified_hf_version = hf_version;
+    }
+
+    // try verify input consensus rules using potentially cached verID, setting verID on success
     if (!check_tx_inputs([&lazy_tx]()->cryptonote::transaction&{ return lazy_tx(); },
       txid,
       txd.valid_input_verification_id,
+      invalid_input_verification_id,
       txd.max_used_block_height,
       txd.max_used_block_id,
       tvc))
     {
       txd.last_failed_height = top_block_height;
       txd.last_failed_id = top_block_hash;
+
+      // The tx is in the pool with an invalid input verID, cache it
+      if (invalid_input_verification_id != crypto::null_hash)
+        m_invalid_input_verification_ids[txid] = invalid_input_verification_id;
+
       return false;
     }
 
     //transaction is ok.
-    return true;
-  }
-  //---------------------------------------------------------------------------------
-  bool tx_memory_pool::is_transaction_ready_to_go(txpool_tx_meta_t& txd, const crypto::hash &txid, const cryptonote::blobdata& txblob, transaction &tx) const
-  {
-    return is_transaction_ready_to_go(txd, txid, cryptonote::blobdata_ref{txblob.data(), txblob.size()}, tx);
-  }
-  //---------------------------------------------------------------------------------
-  bool tx_memory_pool::have_key_images(const std::unordered_set<crypto::key_image>& k_images, const transaction_prefix& tx)
-  {
-    for(size_t i = 0; i!= tx.vin.size(); i++)
-    {
-      CHECKED_GET_SPECIFIC_VARIANT(tx.vin[i], const txin_to_key, itk, false);
-      if(k_images.count(itk.k_image))
-        return true;
-    }
-    return false;
-  }
-  //---------------------------------------------------------------------------------
-  bool tx_memory_pool::append_key_images(std::unordered_set<crypto::key_image>& k_images, const transaction_prefix& tx)
-  {
-    for(size_t i = 0; i!= tx.vin.size(); i++)
-    {
-      CHECKED_GET_SPECIFIC_VARIANT(tx.vin[i], const txin_to_key, itk, false);
-      auto i_res = k_images.insert(itk.k_image);
-      CHECK_AND_ASSERT_MES(i_res.second, false, "internal error: key images pool cache - inserted duplicate image in set: " << itk.k_image);
-    }
     return true;
   }
   //---------------------------------------------------------------------------------
@@ -1544,15 +1656,15 @@ namespace cryptonote
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
     bool changed = false;
+    std::vector<crypto::hash> changed_txids;
     LockedTXN lock(m_blockchain.get_db());
     for(size_t i = 0; i!= tx.vin.size(); i++)
     {
       CHECKED_GET_SPECIFIC_VARIANT(tx.vin[i], const txin_to_key, itk, void());
-      const key_images_container::const_iterator it = m_spent_key_images.find(itk.k_image);
-      if (it != m_spent_key_images.end())
+      const auto ki_range = m_spent_key_images.left.equal_range(itk.k_image);
+      for (auto ki_it = ki_range.first; ki_it != ki_range.second; ++ki_it)
       {
-        for (const crypto::hash &txid: it->second)
-        {
+          const crypto::hash &txid = ki_it->second;
           txpool_tx_meta_t meta;
           if (!m_blockchain.get_txpool_tx_meta(txid, meta))
           {
@@ -1565,20 +1677,32 @@ namespace cryptonote
             MDEBUG("Marking " << txid << " as double spending " << itk.k_image);
             meta.double_spend_seen = true;
             changed = true;
+            changed_txids.push_back(txid);
             try
             {
               m_blockchain.update_txpool_tx(txid, meta);
             }
             catch (const std::exception &e)
             {
+              changed_txids.pop_back();
               MERROR("Failed to update tx meta: " << e.what());
               // continue, not fatal
             }
           }
-        }
       }
     }
     lock.commit();
+    if (!changed_txids.empty())
+    {
+      // Include updated metadata in incremental pool replies.
+      const time_t now = time(NULL);
+      for (const auto &txid : changed_txids)
+      {
+        const auto it = m_added_txs_by_id.find(txid);
+        if (it != m_added_txs_by_id.end())
+          it->second.receive_time = now;
+      }
+    }
     if (changed)
       ++m_cookie;
   }
@@ -1616,15 +1740,25 @@ namespace cryptonote
   }
   //---------------------------------------------------------------------------------
   //TODO: investigate whether boolean return is appropriate
-  bool tx_memory_pool::fill_block_template(block &bl, size_t median_weight, uint64_t already_generated_coins, size_t &total_weight, uint64_t &fee, uint64_t &expected_reward, uint8_t version)
+  bool tx_memory_pool::get_block_template_backlog(const size_t median_weight,
+    const uint64_t already_generated_coins,
+    const uint8_t version/*AKA hf_version*/,
+    const float overpick,
+    const bool include_sensitive,
+    std::vector<tx_block_template_backlog_entry> &selected_backlog)
   {
+    selected_backlog.clear();
+
+    CHECK_AND_ASSERT_MES(overpick >= 0, false, "Block template blocklog overpick cannot be negative");
+    CHECK_AND_ASSERT_MES(overpick <= 100, false, "Block template blocklog overpick should be less than 10000%");
+
     CRITICAL_REGION_LOCAL(m_transactions_lock);
     CRITICAL_REGION_LOCAL1(m_blockchain);
 
-    uint64_t best_coinbase = 0, coinbase = 0;
-    total_weight = 0;
-    fee = 0;
-    
+    uint64_t best_coinbase = 0;
+    uint64_t total_weight = 0;
+    uint64_t fee = 0;
+
     //baseline empty block
     if (!get_block_reward(median_weight, total_weight, already_generated_coins, best_coinbase, version))
     {
@@ -1632,10 +1766,18 @@ namespace cryptonote
       return false;
     }
 
+    static_assert(MAX_HF_VERSION == 16, "Check below weights and limits");
+    const relay_category category = include_sensitive ? relay_category::legacy : relay_category::broadcasted;
+    const size_t max_total_weight_pre_v5 = (130 * median_weight) / 100;
+    const size_t max_total_weight_v5 = 2 * median_weight;
+    const size_t consensus_max_total_weight = version >= 5 ? max_total_weight_v5 : max_total_weight_pre_v5;
+    size_t max_total_weight = consensus_max_total_weight
+      + static_cast<size_t>(overpick * consensus_max_total_weight);
+    const uint64_t reference_tx_weight = DYNAMIC_FEE_REFERENCE_TRANSACTION_WEIGHT;
+    constexpr size_t min_tx_size_approx = 1200;
 
-    size_t max_total_weight_pre_v5 = (130 * median_weight) / 100 - CRYPTONOTE_COINBASE_BLOB_RESERVED_SIZE;
-    size_t max_total_weight_v5 = 2 * median_weight - CRYPTONOTE_COINBASE_BLOB_RESERVED_SIZE;
-    size_t max_total_weight = version >= 5 ? max_total_weight_v5 : max_total_weight_pre_v5;
+    selected_backlog.reserve(std::min<size_t>(2 * median_weight / min_tx_size_approx, CRYPTONOTE_MAX_TX_PER_BLOCK));
+
     std::unordered_set<crypto::key_image> k_images;
 
     LOG_PRINT_L2("Filling block template, median weight " << median_weight << ", " << m_txs_by_fee_and_receive_time.size() << " txes in the pool");
@@ -1643,20 +1785,31 @@ namespace cryptonote
     LockedTXN lock(m_blockchain.get_db());
 
     auto sorted_it = m_txs_by_fee_and_receive_time.begin();
+    bool tentative_break = false;
     for (; sorted_it != m_txs_by_fee_and_receive_time.end(); ++sorted_it)
     {
+      if (tentative_break)
+      {
+        if (selected_backlog.size() && total_weight + reference_tx_weight > max_total_weight)
+          break; // there is not much room left, and last tx breaches the limit, so next txs will probably too
+        tentative_break = false;
+      }
+
+      const crypto::hash &txid = sorted_it->get_right();
       txpool_tx_meta_t meta;
-      if (!m_blockchain.get_txpool_tx_meta(sorted_it->get_right(), meta))
+      if (!m_blockchain.get_txpool_tx_meta(txid, meta))
       {
         static bool warned = false;
         if (!warned)
-          MERROR("  failed to find tx meta: " << sorted_it->get_right() << " (will only print once)");
+          MERROR("  failed to find tx meta: " << txid << " (will only print once)");
         warned = true;
         continue;
       }
-      LOG_PRINT_L2("Considering " << sorted_it->get_right() << ", weight " << meta.weight << ", current block weight " << total_weight << "/" << max_total_weight << ", current coinbase " << print_money(best_coinbase) << ", relay method " << (unsigned)meta.get_relay_method());
+      LOG_PRINT_L2("Considering " << txid << ", weight " << meta.weight << ", current block weight "
+        << total_weight << "/" << max_total_weight << ", current coinbase "
+        << print_money(best_coinbase) << ", relay method " << (unsigned)meta.get_relay_method());
 
-      if (!meta.matches(relay_category::legacy) && !(m_mine_stem_txes && meta.get_relay_method() == relay_method::stem))
+      if (!meta.matches(category) && !(m_mine_stem_txes && meta.get_relay_method() == relay_method::stem))
       {
         LOG_PRINT_L2("  tx relay method is " << (unsigned)meta.get_relay_method());
         continue;
@@ -1667,46 +1820,44 @@ namespace cryptonote
         continue;
       }
 
-      // Can not exceed maximum block weight
+      // Cannot exceed max weight limit we set (may be greater than the block weight limit, depending on `overpick`)
       if (max_total_weight < total_weight + meta.weight)
       {
         LOG_PRINT_L2("  would exceed maximum block weight");
+        tentative_break = true;
         continue;
       }
 
-      // start using the optimal filling algorithm from v5
-      if (version >= 5)
+      uint64_t coinbase = 0;
       {
-        // If we're getting lower coinbase tx,
-        // stop including more tx
+        // If we're getting lower coinbase tx, and not overpicking,
+        // stop including more tx. If overpicking, set `tentative_break`, which
+        // will trigger a re-calculation of `max_total_weight` next loop.
         uint64_t block_reward;
         if(!get_block_reward(median_weight, total_weight + meta.weight, already_generated_coins, block_reward, version))
         {
-          LOG_PRINT_L2("  would exceed maximum block weight");
-          continue;
+          block_reward = 0;
+          tentative_break = true;
+          if (0 == overpick)
+          {
+            LOG_PRINT_L2("  would exceed maximum block weight");
+            continue;
+          }
         }
-        coinbase = block_reward + fee + meta.fee;
-        if (coinbase < template_accept_threshold(best_coinbase))
+        else
         {
-          LOG_PRINT_L2("  would decrease coinbase to " << print_money(coinbase));
-          continue;
+          coinbase = block_reward + fee + meta.fee;
+          if (coinbase < best_coinbase)
+          {
+            tentative_break = true;
+            if (0 == overpick)
+            {
+              LOG_PRINT_L2("  would decrease coinbase to " << print_money(coinbase));
+              continue;
+            }
+          }
         }
       }
-      else
-      {
-        // If we've exceeded the penalty free weight,
-        // stop including more tx
-        if (total_weight > median_weight)
-        {
-          LOG_PRINT_L2("  would exceed median block weight");
-          break;
-        }
-      }
-
-      // "local" and "stem" txes are filtered above
-      cryptonote::blobdata txblob = m_blockchain.get_txpool_tx_blob(sorted_it->get_right(), relay_category::all);
-
-      cryptonote::transaction tx;
 
       // Skip transactions that are not ready to be
       // included into the blockchain or that are
@@ -1715,120 +1866,73 @@ namespace cryptonote
       bool ready = false;
       try
       {
-        ready = is_transaction_ready_to_go(meta, sorted_it->get_right(), txblob, tx);
+        ready = is_transaction_ready_to_go(meta, txid, version);
       }
       catch (const std::exception &e)
       {
         MERROR("Failed to check transaction readiness: " << e.what());
         // continue, not fatal
       }
-      if (memcmp(&original_meta, &meta, sizeof(meta)))
+      const uint8_t blockchain_hf_version = m_blockchain.get_current_hard_fork_version();
+      if (version == blockchain_hf_version && memcmp(&original_meta, &meta, sizeof(meta)))
       {
         try
-	{
-	  m_blockchain.update_txpool_tx(sorted_it->get_right(), meta);
-	}
+        {
+          m_blockchain.update_txpool_tx(txid, meta);
+        }
         catch (const std::exception &e)
-	{
-	  MERROR("Failed to update tx meta: " << e.what());
-	  // continue, not fatal
-	}
+        {
+          MERROR("Failed to update tx meta: " << e.what());
+          // continue, not fatal
+        }
       }
       if (!ready)
       {
         LOG_PRINT_L2("  not ready to go");
         continue;
       }
-      if (have_key_images(k_images, tx))
+
+      // Test key images do not conflict w/ other txs' key images in the template
+      std::unordered_set<crypto::key_image> tx_k_images;
+      const auto tx_ki_range = m_spent_key_images.right.equal_range(txid);
+      bool has_ki_conflict = false;
+      for (auto ki_it = tx_ki_range.first; ki_it != tx_ki_range.second; ++ki_it)
+      {
+        const crypto::key_image &ki = ki_it->second;
+        if (k_images.count(ki))
+        {
+          has_ki_conflict = true;
+          break;
+        }
+        tx_k_images.insert(ki_it->second);
+      }
+
+      if (has_ki_conflict)
       {
         LOG_PRINT_L2("  key images already seen");
         continue;
       }
 
-      bl.tx_hashes.push_back(sorted_it->get_right());
+      if (tentative_break && overpick > 0)
+      {
+        // If overpicking, set weight limit as overpick ratio against optimal, which is the lowest
+        // `total_weight` value when `tentative_break` is tripped
+        max_total_weight = std::min<size_t>(max_total_weight, total_weight * (1 + overpick));
+      }
+
+      selected_backlog.push_back(tx_block_template_backlog_entry{txid, meta.weight, meta.fee});
       total_weight += meta.weight;
       fee += meta.fee;
-      best_coinbase = coinbase;
-      append_key_images(k_images, tx);
+      best_coinbase = std::max(best_coinbase, coinbase);
+      k_images.merge(tx_k_images);
       LOG_PRINT_L2("  added, new block weight " << total_weight << "/" << max_total_weight << ", coinbase " << print_money(best_coinbase));
     }
     lock.commit();
 
-    expected_reward = best_coinbase;
-    LOG_PRINT_L2("Block template filled with " << bl.tx_hashes.size() << " txes, weight "
+    LOG_PRINT_L2("Block template backlog filled with " << selected_backlog.size() << " txes, weight "
         << total_weight << "/" << max_total_weight << ", coinbase " << print_money(best_coinbase)
         << " (including " << print_money(fee) << " in fees)");
     return true;
-  }
-  //---------------------------------------------------------------------------------
-  size_t tx_memory_pool::validate(uint8_t version)
-  {
-    CRITICAL_REGION_LOCAL(m_transactions_lock);
-    CRITICAL_REGION_LOCAL1(m_blockchain);
-
-    // Simply throw away incremental info, too difficult to update
-    m_added_txs_by_id.clear();
-    m_added_txs_start_time = (time_t)0;
-    m_removed_txs_by_time.clear();
-    m_removed_txs_start_time = (time_t)0;
-
-    MINFO("Validating txpool contents for v" << (unsigned)version);
-
-    LockedTXN lock(m_blockchain.get_db());
-
-    struct tx_entry_t
-    {
-      crypto::hash txid;
-      txpool_tx_meta_t meta;
-    };
-
-    // get all txids
-    std::vector<tx_entry_t> txes;
-    m_blockchain.for_all_txpool_txes([&txes](const crypto::hash &txid, const txpool_tx_meta_t &meta, const cryptonote::blobdata_ref*) {
-      if (!meta.pruned) // skip pruned txes
-        txes.push_back({txid, meta});
-      return true;
-    }, false, relay_category::all);
-
-    // take them all out and add them back in, some might fail
-    size_t added = 0;
-    for (auto &e: txes)
-    {
-      try
-      {
-        size_t weight;
-        uint64_t fee;
-        cryptonote::transaction tx;
-        cryptonote::blobdata blob;
-        bool relayed, do_not_relay, double_spend_seen, pruned;
-        crypto::hash valid_input_verification_id;
-        if (!take_tx(e.txid, tx, blob, weight, fee, valid_input_verification_id, relayed, do_not_relay, double_spend_seen, pruned))
-          MERROR("Failed to get tx " << e.txid << " from txpool for re-validation");
-
-        cryptonote::tx_verification_context tvc{};
-        relay_method tx_relay = e.meta.get_relay_method();
-        if (!add_tx(tx, e.txid, blob, e.meta.weight, tvc, tx_relay, relayed, version,
-          /*nic_verified_hf_version=*/0, valid_input_verification_id))
-        {
-          MINFO("Failed to re-validate tx " << e.txid << " for v" << (unsigned)version << ", dropped");
-          continue;
-        }
-        m_blockchain.update_txpool_tx(e.txid, e.meta);
-        ++added;
-      }
-      catch (const std::exception &e)
-      {
-        MERROR("Failed to re-validate tx from pool");
-        continue;
-      }
-    }
-
-    lock.commit();
-
-    const size_t n_removed = txes.size() - added;
-    if (n_removed > 0)
-      ++m_cookie;
-    return n_removed;
   }
   //---------------------------------------------------------------------------------
   void tx_memory_pool::add_tx_to_transient_lists(const crypto::hash& txid, double fee, time_t receive_time, bool sensitive)
@@ -1896,6 +2000,9 @@ namespace cryptonote
       MDEBUG("Removing tx " << txid << " from tx pool, but it was not found in the map of added txs");
     }
     track_removed_tx(txid, sensitive);
+
+    // Remove from invalid input cache (may not be present)
+    m_invalid_input_verification_ids.erase(txid);
   }
   //---------------------------------------------------------------------------------
   void tx_memory_pool::track_removed_tx(const crypto::hash& txid, bool sensitive)

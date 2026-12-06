@@ -1,4 +1,4 @@
-// Copyright (c) 2023-2024, The Monero Project
+// Copyright (c) 2023-2026, The Monero Project
 //
 // All rights reserved.
 //
@@ -197,7 +197,8 @@ static bool tx_ver_legacy_ring_sigs(transaction& tx, const rct::ctkeyM& mix_ring
 
         const bool ver = crypto::check_ring_signature(tx_prefix_hash,
             pin->k_image,
-            p_output_keys,
+            p_output_keys.data(),
+            p_output_keys.size(),
             tx.signatures.at(input_idx).data());
         if (!ver)
         {
@@ -310,10 +311,37 @@ static bool ver_non_input_consensus_templated(TxForwardIt tx_begin, TxForwardIt 
     return true;
 }
 
+static void collect_transparent_amount_commitments_from_tx(
+    const transaction &tx,
+    std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments_inout)
+{
+    // Note: we do not clear transparent_amount_commitments_inout because it may be a rolling cache
+
+    // We only need commitments for transparent amounts, which are tx version 1 || coinbase txs
+    if (!has_transparent_amounts(tx))
+        return;
+    for (const auto &tx_out : tx.vout)
+    {
+        const uint64_t amount = tx_out.amount;
+        if (transparent_amount_commitments_inout.find(amount) == transparent_amount_commitments_inout.end())
+            transparent_amount_commitments_inout[amount] = rct::zeroCommitVartime(amount);
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 namespace cryptonote
 {
+
+void collect_transparent_amount_commitments(
+    const transaction &miner_tx,
+    const std::vector<std::pair<transaction, blobdata>> &tx_pairs,
+    std::unordered_map<uint64_t, rct::key> &transparent_amount_commitments_inout)
+{
+    collect_transparent_amount_commitments_from_tx(miner_tx, transparent_amount_commitments_inout);
+    for (const auto &tx : tx_pairs)
+        collect_transparent_amount_commitments_from_tx(tx.first, transparent_amount_commitments_inout);
+}
 
 uint64_t get_transaction_weight_limit(const uint8_t hf_version)
 {
@@ -406,7 +434,6 @@ bool ver_mixed_rct_semantics(std::vector<const rct::rctSig*> rvv)
             // coinbase should not come here, so we reject for all other types
             MERROR("Unexpected Null rctSig type");
             return false;
-            break;
         case rct::RCTTypeSimple:
             if (!rct::verRctSemanticsSimple(rv))
             {
@@ -442,7 +469,6 @@ bool ver_mixed_rct_semantics(std::vector<const rct::rctSig*> rvv)
         default:
             MERROR("Unknown rct type: " << rv.type);
             return false;
-            break;
         }
 
         // Save this ring sig for later, as we will attempt simple RCT semantics batch verification
@@ -469,7 +495,7 @@ bool ver_non_input_consensus(const transaction& tx, tx_verification_context& tvc
     return ver_non_input_consensus_templated(&tx, &tx + 1, tvc, hf_version);
 }
 
-bool ver_non_input_consensus(const pool_supplement& ps, tx_verification_context& tvc,
+bool ver_non_input_consensus(pool_supplement& ps, tx_verification_context& tvc,
     const std::uint8_t hf_version)
 {
     // We already verified the pool supplement for this hard fork version! Yippee!
